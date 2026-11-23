@@ -1,0 +1,24 @@
+{
+  "id": "ai.clawcl.zhihui",
+  "name": "智汇舱",
+  "version": "0.1.0",
+  "runtime": "service",
+  "kind": "view",
+  "surfaces": ["view"],
+  "openIn": ["view", "window"],
+  "entry": {
+    "view": "./view/index.html"
+  },
+  "icon": "./icon.svg",
+  "description": "采集、待办与本地数据工作台（后端 SQLite）",
+  "author": "DeskLink AI",
+  "category": "AI",
+  "backend": {
+    "entry": "./service/index.js",
+    "engine": { "type": "node", "minVersion": "24" },
+    "cwd": "./service",
+    "port": 0,
+    "health": "/healthz"
+  },
+  "permissions": []
+}

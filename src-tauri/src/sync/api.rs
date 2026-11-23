@@ -33,6 +33,7 @@ fn device_headers(id: Option<&str>) -> reqwest::header::HeaderMap {
 
 async fn send(method: reqwest::Method, path: &str, token: &str, device_id: Option<&str>, body: Option<Value>) -> Result<Value, String> {
     let url = format!("{}{}", base_url(), path);
+    crate::net::ensure_url_allowed(&url)?;
     let c = client()?;
     let mut req = c
         .request(method, &url)

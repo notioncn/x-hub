@@ -354,6 +354,7 @@ pub async fn stream_chat_ex_with_cancel<F>(
 where
     F: FnMut(String) -> Result<(), String>,
 {
+    crate::net::ensure_url_allowed(&model.base_url)?;
     // OpenAI 消息格式：tool 消息 / 带 tool_calls 的 assistant 按协议展开（见 payload_message）
     let payload_messages: Vec<Value> = messages.iter().map(payload_message).collect();
 
@@ -700,6 +701,7 @@ pub async fn fetch_provider_models(
     base_url: &str,
     api_key: &str,
 ) -> Result<Vec<String>, String> {
+    crate::net::ensure_url_allowed(base_url)?;
     crate::credentials::validate_endpoint(base_url)?;
     let client = reqwest::Client::builder()
         .redirect(reqwest::redirect::Policy::none())

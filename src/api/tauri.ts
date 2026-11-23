@@ -912,8 +912,17 @@ export interface DataPathInfo {
   mode: 'default' | 'custom' | 'portable'
 }
 
-// 开机自启动已按用户要求移除（2026-10-31，macOS 移植版）：后端命令仍在
-//（留作后续恢复入口），前端不再提供设置项与调用。
+/** 开机自启动真实状态：区分「用户意图」与「系统里是否真的会生效」 */
+export interface AutostartStatus {
+  /** 是否真正会开机自启 = configured && registered && !os_disabled */
+  enabled: boolean
+  /** 用户开关意图（config.run_at_startup） */
+  configured: boolean
+  /** Windows Run 键或 macOS LaunchAgent 已注册且指向当前应用 */
+  registered: boolean
+  /** 被任务管理器/安全软件在启动项里禁用 */
+  os_disabled: boolean
+}
 
 
 export interface WeatherCurrent {
@@ -1685,6 +1694,8 @@ export const tauriApi = {
   recorderCancel: () => invoke<void>('recorder_cancel'),
   /** 在资源管理器/Finder 中定位产物文件 */
   recorderReveal: (path: string) => invoke<void>('recorder_reveal', { path }),
+  getRunAtStartup: () => invoke<AutostartStatus>('get_run_at_startup'),
+  setRunAtStartup: (enabled: boolean) => invoke<void>('set_run_at_startup', { enabled }),
   getStartupHidden: () => invoke<boolean>('get_startup_hidden'),
   /** 右下角通知窗：前端上报内容高度→后端锚定工作区右下角并显示 */
   noticeReady: () => invoke<void>('notice_ready'),

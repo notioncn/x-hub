@@ -1965,8 +1965,17 @@ export function useStore() {
 
   // ---- 开机自启动 ----
   /** 应用开机自启动开关，失败回滚内存状态 */
-  // 开机自启动已按用户要求移除（2026-10-31，macOS 移植版）：设置页不再提供开关，
-  // 后端启动时统一清理历史残留（见 lib.rs）。
+  async function setRunAtStartup(value: boolean) {
+    const prev = state.config.run_at_startup
+    state.config.run_at_startup = value
+    if (!isTauri()) return
+    try {
+      await tauriApi.setRunAtStartup(value)
+    } catch (e) {
+      state.config.run_at_startup = prev
+      throw e
+    }
+  }
 
   // ---- 桌面悬浮球（ADR 0004）：开关/贴边隐藏/同显/按钮统一经 floating_ball_save_settings 落盘，
   // 不走 saveConfig（后端对悬浮球字段做磁盘合并保护，见 commands::save_config） ----
@@ -2371,7 +2380,7 @@ export function useStore() {
     setKeepAliveRunning,
     setExtensionAgentGrant,
     setExtensionRowClick,
-    // 开机自启动 setRunAtStartup 已移除（2026-10-31 用户要求，见上方注释）
+    setRunAtStartup,
     setFloatingBallEnabled,
     setFloatingBallAutoHide,
     setFloatingBallWithMain,

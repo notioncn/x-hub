@@ -125,9 +125,12 @@ pub struct AppConfig {
     /// 后端每次推送通知时读当前值随事件下发，改设置立即生效（无需重启通知窗）
     #[serde(default = "default_notice_duration_ms")]
     pub notice_duration_ms: i64,
-    /// 联网功能总开关（默认开启）：有网显示在线内容、无网自动隐藏；关闭后完全不发起网络请求
-    #[serde(default = "default_true")]
+    /// 无云模式下的公网总开关（默认关闭）：显式开启后才允许账号、同步、远程 AI 等公网请求
+    #[serde(default)]
     pub online_enabled: bool,
+    /// 旧配置一次性迁移标记；避免覆盖用户之后显式开启在线功能的选择
+    #[serde(default)]
+    pub offline_defaults_migrated: bool,
     /// 云同步「自动同步」开关（默认关闭）：开启后 outbox 非空 / 定时对账 / 聚焦返回
     /// 自动跑一轮同步（内部 20s 节流）；关闭则只在用户点「立即同步」时同步
     #[serde(default)]
@@ -374,8 +377,8 @@ pub struct AppConfig {
     /// 字段保留只为兼容旧 `app.json`，读到即被 [`migrate_legacy_endpoints`] 归一并落盘。
     #[serde(default)]
     pub update_endpoint: String,
-    /// 自动升级总开关（默认开启）：关闭后不再发起版本检查
-    #[serde(default = "default_true")]
+    /// 自动升级总开关（无云模式默认关闭）：关闭后不再发起版本检查
+    #[serde(default)]
     pub auto_update_enabled: bool,
     /// 静默检查更新频率（小时，默认 4）
     #[serde(default = "default_update_interval_hours")]
@@ -587,7 +590,8 @@ impl Default for AppConfig {
             countdown_sound: false,
             clock_quote: String::new(),
             notice_duration_ms: default_notice_duration_ms(),
-            online_enabled: true,
+            online_enabled: false,
+            offline_defaults_migrated: true,
             sync_auto_enabled: false,
             agent_permission_mode: default_agent_permission_mode(),
             agent_about_me: String::new(),
@@ -666,7 +670,7 @@ impl Default for AppConfig {
             run_at_startup: false,
             // 废弃字段（不再被读取）：升级清单地址真相源是 config::update_manifest_url()
             update_endpoint: String::new(),
-            auto_update_enabled: true,
+            auto_update_enabled: false,
             update_interval_hours: default_update_interval_hours(),
             skipped_update_version: String::new(),
             update_snooze_until_ms: 0,
@@ -741,6 +745,13 @@ pub fn load_from(path: &Path) -> AppConfig {
 /// 返回值 = 是否有改动（有则调用方负责落盘）。
 fn normalize(config: &mut AppConfig) -> bool {
     let mut changed = false;
+    if !config.offline_defaults_migrated {
+        config.online_enabled = false;
+        config.auto_update_enabled = false;
+        config.sync_auto_enabled = false;
+        config.offline_defaults_migrated = true;
+        changed = true;
+    }
     if config.clock_quote == "日拱一卒，功不唐捐。" {
         config.clock_quote = String::new();
         changed = true;
@@ -828,6 +839,8 @@ const BACKEND_MANAGED_FIELDS: &[&str] = &[
     // 已废弃的两个端点字段（v0.6.1）：真相源是内置常量，只由 migrate_legacy_endpoints 归一
     "market_endpoint",
     "update_endpoint",
+    // 无云迁移标记只由后端迁移写入，前端旧快照不得将其回滚
+    "offline_defaults_migrated",
 ];
 
 /// `save_config` 的「以磁盘为准」合并（**纯函数，便于回归测试**）：把前端整份提交的配置
@@ -855,6 +868,7 @@ pub fn merge_disk_authoritative(merged: &mut AppConfig, disk: &AppConfig) {
     // 归一后的服务端地址覆盖成空串（行为无影响，但文件里会来回翻烧饼）
     merged.market_endpoint = disk.market_endpoint.clone();
     merged.update_endpoint = disk.update_endpoint.clone();
+    merged.offline_defaults_migrated = disk.offline_defaults_migrated;
     merged.skill_roots = disk.skill_roots.clone();
     merged.skipped_update_version = disk.skipped_update_version.clone();
     // 「稍后再提示」到期时间由 snooze_update 命令独占写盘，前端快照里只有启动时的旧值；
@@ -910,17 +924,45 @@ mod tests {
     }
 
     #[test]
-    fn auto_update_default_consistent_across_serde_and_default_impl() {
-        // 两级默认值必须一致：serde 字段默认（app.json 缺字段时取 default_true）与
-        // Default impl（首次生成/文件损坏回退）若漂移，会出现「新装用户与老用户升级后
-        // 的默认行为不同」——曾在外部反馈（2026-10-01）中作为问题 3 提出，此处锁住
-        assert_eq!(default_true(), true);
-        assert!(AppConfig::default().auto_update_enabled);
+    fn default_config_is_offline() {
+        let config = AppConfig::default();
+        assert!(!config.online_enabled);
+        assert!(!config.auto_update_enabled);
+        assert!(!config.sync_auto_enabled);
+        assert!(config.offline_defaults_migrated);
+
         let from_empty: AppConfig = serde_json::from_str("{}").unwrap();
-        assert_eq!(
-            from_empty.auto_update_enabled,
-            AppConfig::default().auto_update_enabled
-        );
+        assert!(!from_empty.online_enabled);
+        assert!(!from_empty.auto_update_enabled);
+    }
+
+    #[test]
+    fn legacy_config_migrates_to_offline_once() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("app.json");
+        let mut legacy = AppConfig::default();
+        legacy.offline_defaults_migrated = false;
+        legacy.online_enabled = true;
+        legacy.auto_update_enabled = true;
+        legacy.sync_auto_enabled = true;
+        fs::write(&path, serde_json::to_string(&legacy).unwrap()).unwrap();
+
+        let migrated = load_from(&path);
+        assert!(!migrated.online_enabled);
+        assert!(!migrated.auto_update_enabled);
+        assert!(!migrated.sync_auto_enabled);
+        assert!(migrated.offline_defaults_migrated);
+
+        // 迁移后用户显式开启的选择不得被下一次启动再次关闭。
+        let mut enabled = migrated;
+        enabled.online_enabled = true;
+        enabled.auto_update_enabled = true;
+        enabled.sync_auto_enabled = true;
+        save_to(&enabled, &path).unwrap();
+        let reloaded = load_from(&path);
+        assert!(reloaded.online_enabled);
+        assert!(reloaded.auto_update_enabled);
+        assert!(reloaded.sync_auto_enabled);
     }
 
     #[test]
@@ -1117,6 +1159,7 @@ mod tests {
         );
 
         let mut merged = snapshot.clone();
+        merged.offline_defaults_migrated = false;
         merge_disk_authoritative(&mut merged, &disk);
 
         // 比对整体 JSON：字段级断言写漏了也逃不掉（JSON 里每个键都要等于磁盘值）

@@ -495,8 +495,8 @@ onMounted(() => {
 
           <div class="setting-row">
             <div class="setting-info">
-              <span class="setting-name">联网功能</span>
-              <span class="setting-desc">开启后：有网时显示天气与在线名言；无网时自动隐藏在线内容（不影响本地功能）</span>
+              <span class="setting-name">在线功能（默认关闭）</span>
+              <span class="setting-desc">显式开启后允许账号、云同步、远程 AI、扩展市场、更新检查、天气等公网请求；不影响本地扩展、本机 AI 和回环服务</span>
             </div>
             <button
               class="toggle"

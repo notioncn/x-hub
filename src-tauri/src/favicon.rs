@@ -210,6 +210,7 @@ async fn fetch_bytes_capped(
     url: &str,
     cap: usize,
 ) -> Option<(Vec<u8>, String)> {
+    crate::net::ensure_url_allowed(url).ok()?;
     let mut resp = client.get(url).send().await.ok()?;
     if !resp.status().is_success() {
         return None;

@@ -135,3 +135,11 @@ test('并发跨扩展调用使用独立编号，其他扩展不能伪造回复',
   assert.equal(messages[0][1], 'http://xhub-ext.a.localhost')
   assert.equal(messages[1][1], 'http://xhub-ext.b.localhost')
 })
+
+test('macOS ATS 只为 localhost 及子域开放扩展 HTTP 导航', () => {
+  const plist = readFileSync(path.join(root, 'src-tauri/Info.plist'), 'utf8')
+  assert.match(plist, /<key>NSAllowsLocalNetworking<\/key>\s*<true\/>/)
+  assert.match(plist,
+    /<key>localhost<\/key>\s*<dict>\s*<key>NSIncludesSubdomains<\/key>\s*<true\/>\s*<key>NSExceptionAllowsInsecureHTTPLoads<\/key>\s*<true\/>\s*<\/dict>/)
+  assert.doesNotMatch(plist, /<key>NSAllowsArbitraryLoads(?:InWebContent)?<\/key>\s*<true\/>/)
+})

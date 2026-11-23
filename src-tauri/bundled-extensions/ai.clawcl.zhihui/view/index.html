@@ -1,0 +1,42 @@
+<!doctype html>
+<html lang="zh-CN" data-theme="light">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <meta name="theme-color" content="#f7f8fa" />
+    <meta name="description" content="DeskLink AI — 个人 AI 工作台" />
+    <link rel="icon" type="image/svg+xml" href="./desklink-icon.svg" />
+    <title>DeskLink AI</title>
+    <script type="module" crossorigin src="./assets/index-TPwtf0zy.js"></script>
+    <link rel="stylesheet" crossorigin href="./assets/index-BBBnbB_0.css">
+  </head>
+  <body>
+    <div id="root"></div>
+    <script>
+      // 启动自检：React 还没挂载就报错时，把原始错误显示在页面上，
+      // 避免在宿主的 iframe 里只剩一片空白（宿主控制台默认看不到扩展的 JS 报错）。
+      (function () {
+        function show(message) {
+          var root = document.getElementById('root')
+          if (!root || root.childElementCount) return
+          root.textContent = ''
+          var box = document.createElement('pre')
+          box.style.cssText = 'padding:24px;font:13px/1.6 ui-monospace,Menlo,monospace;color:#c0392b;white-space:pre-wrap'
+          box.textContent = message
+          root.appendChild(box)
+        }
+        window.addEventListener('error', function (event) {
+          var target = event.target
+          show('扩展启动失败：' + (event.message || (target && target.src) || '未知错误'))
+        }, true)
+        window.addEventListener('unhandledrejection', function (event) {
+          var reason = event.reason
+          show('扩展启动失败（Promise）：' + ((reason && (reason.stack || reason.message)) || String(reason)))
+        })
+        setTimeout(function () {
+          show('扩展 5 秒后仍未渲染：模块脚本可能没有执行')
+        }, 5000)
+      })()
+    </script>
+  </body>
+</html>

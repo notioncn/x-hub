@@ -14,8 +14,16 @@
 # =============================================================================
 set -euo pipefail
 cd "$(dirname "$0")/.."
+ROOT_DIR="$(pwd)"
+BUILD_ROOT="${XHUB_BUILD_ROOT:-$(cd "$ROOT_DIR/.." && pwd)}"
+export NPM_CONFIG_CACHE="${NPM_CONFIG_CACHE:-$BUILD_ROOT/caches/npm}"
+export CARGO_HOME="${CARGO_HOME:-$BUILD_ROOT/caches/cargo}"
+export CARGO_TARGET_DIR="${CARGO_TARGET_DIR:-$BUILD_ROOT/target}"
+export TMPDIR="${TMPDIR:-$BUILD_ROOT/tmp}"
+mkdir -p "$NPM_CONFIG_CACHE" "$CARGO_HOME" "$CARGO_TARGET_DIR" "$TMPDIR"
 
 MODE="${1:-build}"
+TARGET="aarch64-apple-darwin"
 
 require() {
   local cmd="$1"
@@ -45,8 +53,8 @@ if [ "$missing" -ne 0 ]; then
 fi
 
 echo ""
-echo "==> 安装前端依赖 =="
-npm install
+echo "==> 安装锁定前端依赖 =="
+npm ci
 
 case "$MODE" in
   dev|--dev)
@@ -55,16 +63,16 @@ case "$MODE" in
     ;;
   test|--test)
     echo "==> 运行 Rust 单元测试 =="
-    (cd src-tauri && cargo test)
+    (cd src-tauri && cargo test --target "$TARGET")
     ;;
   *)
-    echo "==> 构建 macOS 安装包（.app + .dmg）=="
-    npm run tauri:build
-    # 版本号从 package.json 动态读取（跟随上游同步，勿在此写死）
+    echo "==> 构建 Apple Silicon 安装包（.app + .dmg）=="
+    npm run tauri:build -- --target "$TARGET"
     VER=$(node -p "require('./package.json').version")
+    BUNDLE_DIR="$CARGO_TARGET_DIR/$TARGET/release/bundle"
     echo ""
-    echo "==> 完成（v$VER）。产物位于：src-tauri/target/release/bundle/"
-    echo "     .app：src-tauri/target/release/bundle/macos/x-hub.app"
-    echo "     .dmg：src-tauri/target/release/bundle/dmg/x-hub_${VER}_aarch64.dmg"
+    echo "==> 完成（v${VER}）。产物位于：$BUNDLE_DIR"
+    echo "     .app：$BUNDLE_DIR/macos/x-hub.app"
+    echo "     .dmg：$BUNDLE_DIR/dmg/x-hub_${VER}_aarch64.dmg"
     ;;
 esac
