@@ -4807,6 +4807,1164 @@ pub fn clear_memories(state: State<'_, DbState>) -> Result<crate::repo::memory::
     Ok(counts)
 }
 
+// ---------------------------------------------------------------------------
+// 记忆检索质量评估与埋点（M1 收尾：让「召不回」可量化、可归因）
+// ---------------------------------------------------------------------------
+
+/// 取当前 embedding 配置并组装成评估所需的上下文。
+/// 未配置模型返回 None —— 调用方据此区分「配了但失败」与「压根没配」。
+fn embedding_context() -> Option<crate::memory_evaluation::EmbeddingContext> {
+    let (model, api_key) = crate::embedding::current_embedding();
+    model.map(|m| crate::memory_evaluation::EmbeddingContext { model: m, api_key })
+}
+
+/// 语义层完整性自检（**零标注**，用户实际能跑的入口）。
+///
+/// 不需要用户提供「问 X 应召回 Y」的 labels —— 那类带标注评估在真实场景里拿不到。
+/// 自检把每条 ready 语义记忆自己的向量拿出来检索它自己，暴露
+/// 「字段看着健康、实际永远召不回」的行（向量损坏 / NaN / 维度不符 / 换模型后空间不匹配）。
+///
+/// 纯只读、零网络，所以可以整段放在持锁块里。
+#[tauri::command]
+pub fn check_memory_integrity(
+    state: State<'_, DbState>,
+) -> Result<crate::memory_evaluation::IntegrityReport, String> {
+    // 模型配置在锁外读：config 有自己的锁，先取完再拿 DB 锁，避免两把锁交叉持有
+    let ctx = embedding_context();
+    let conn = state.0.lock().map_err(|_| "数据库锁异常")?;
+    Ok(crate::memory_evaluation::check_integrity(&conn, ctx.as_ref()))
+}
+
+/// 带标注的检索质量评估：precision / recall / MRR + **根因分类**。
+///
+/// 锁纪律：向量化是网络调用，必须在**锁外**做完再进持锁块。
+/// `memory_evaluation::evaluate` 因此被设计成纯只读、零网络
+///（VectorSource 刻意不提供 Auto 支），就是为了让调用方能安全地握着 DB 锁执行它。
+#[tauri::command]
+pub async fn evaluate_memory_retrieval(
+    state: State<'_, DbState>,
+    queries: Vec<crate::memory_evaluation::EvaluationQuery>,
+) -> Result<crate::memory_evaluation::EvaluationReport, String> {
+    if queries.is_empty() {
+        return Err("评估查询不能为空".into());
+    }
+    // 条数上限交给模块内部截断（并回传 skipped 记录），这里不重复判断：
+    // 两处上限不一致时，用户看到的 results 会与 summary 对不上。
+
+    // ── 锁外：把每条 query 的向量准备好 ──────────────────────────
+    // 未配置模型时整批向量都是 None：仍然要跑，因为 n-gram 两层（情景/工作）的评估
+    // 不依赖向量；而每条结果都会带上 NoEmbeddingModel 的根因说明，用户看得懂缺了什么。
+    let ctx = embedding_context();
+    let vectors: Vec<Option<Vec<f32>>> = match &ctx {
+        None => vec![None; queries.len()],
+        Some(c) => queries
+            .iter()
+            .map(|q| {
+                let query = q.query.trim();
+                if query.is_empty() {
+                    return None;
+                }
+                // 评估是同步批量、不提供中途取消：恒 false 哨兵
+                fn never_cancelled() -> bool {
+                    false
+                }
+                crate::embedding::embed_sync(query, &c.model, c.api_key.as_deref(), &never_cancelled).ok()
+            })
+            .collect(),
+    };
+
+    // ── 持锁：纯只读评估 ────────────────────────────────────────
+    let source = crate::memory_evaluation::VectorSource::PerQuery(&vectors);
+    let conn = state.0.lock().map_err(|_| "数据库锁异常")?;
+    let (results, summary) = crate::memory_evaluation::evaluate(&conn, &queries, &source, ctx.as_ref());
+    Ok(crate::memory_evaluation::EvaluationReport { results, summary })
+}
+
+/// 埋点聚合视图：按 operation 给出降级/失败/跳过计数与原因分布。
+///
+/// 不读 DB（埋点是进程内内存缓冲），所以不拿锁也不该拿锁——
+/// 握着 DB 锁去做与 DB 无关的事只会增加锁竞争。
+#[tauri::command]
+pub fn get_memory_telemetry(limit: Option<usize>) -> Result<serde_json::Value, String> {
+    let lim = limit.unwrap_or(50).clamp(1, 200);
+    Ok(serde_json::json!({
+        "aggregates": crate::memory_telemetry::summarize(),
+        "recent": crate::memory_telemetry::recent(lim),
+    }))
+}
+
+// ---------------------------------------------------------------------------
+// AI 报告（M2-A 数据层命令面）
+// ---------------------------------------------------------------------------
+//
+// 只做 CRUD + 章节 + 版本快照。导出（markdown/html/pdf）在 M2-C 接 export_render.rs，
+// AI 编排（4 文风 × 7 操作、章节生成、证据缺口）在 M2-B —— 不在这里铺满 Oracle 的 19 个通道，
+// 免得留下一堆「命令已注册、实现是空壳」的入口。
+
+/// 一条引文的跨 IPC 视图：把「位置」与「来源」合并成一个对象。
+///
+/// repo 层内部用 `(Section0, Citation)` 元组（导出规范化就吃这个形状），
+/// 但**元组经 serde_json 序列化成二元数组** `[{sectionId,position},{id,...}]`——
+/// 前端要写 `c[0].sectionId` / `c[1].snippet` 取值，既难读又易错，字段顺序一变就静默错位。
+/// 跨 IPC 边界统一扁平成对象，前端按名取字段。
+#[derive(serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CitationView {
+    /// 所属章节 id；0 = 报告级引文
+    pub section_id: i64,
+    /// 在该章节内的位置（1 基）
+    pub position: i64,
+    pub id: i64,
+    pub uid: String,
+    pub source_type: String,
+    pub source_id: String,
+    pub locator: String,
+    pub snippet: String,
+    pub confidence: Option<f64>,
+    pub captured_at: String,
+    /// 来源实体的显示名（笔记标题 / 待办标题 / URL…）；查不到回退 source_id。
+    /// 界面直接展示，省得前端再为每条引文发一次来源查询（N+1）。
+    pub source_title: String,
+    pub source_url: Option<String>,
+}
+
+/// 报告详情：报告本体 + 全部章节 + 引文（界面一次拿到，不做 N+1 逐章节/逐引文查）。
+#[derive(serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ReportDetail {
+    pub report: crate::repo::report::Report,
+    pub template_name: String,
+    pub sections: Vec<crate::repo::report::Section>,
+    pub citations: Vec<CitationView>,
+}
+
+#[tauri::command]
+pub fn create_report(
+    state: State<'_, DbState>,
+    title: String,
+    template: String,
+    config: Option<serde_json::Value>,
+    materials: Option<serde_json::Value>,
+) -> Result<i64, String> {
+    if title.trim().is_empty() {
+        return Err("报告标题不能为空".into());
+    }
+    let conn = state.0.lock().map_err(|_| "数据库锁异常")?;
+    // 模板 key 不做白名单校验：Oracle 对未知模板回退到 custom 而不是报错，
+    // 拒掉会让「旧客户端存的模板在新版本里还没登记」这种情况打不开自己的报告
+    crate::repo::report::create(&conn, title.trim(), &template, config, materials)
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+pub fn get_report(
+    state: State<'_, DbState>,
+    id: i64,
+) -> Result<Option<ReportDetail>, String> {
+    let conn = state.0.lock().map_err(|_| "数据库锁异常")?;
+    let Some(report) = crate::repo::report::get(&conn, id).map_err(|e| e.to_string())? else {
+        return Ok(None);
+    };
+    let template_name = crate::repo::report::template_name(&report.template);
+    let sections = crate::repo::report::sections(&conn, id).map_err(|e| e.to_string())?;
+    // 元组 → 扁平对象，并顺手补上来源显示名（省得前端为每条引文再发一次查询）
+    let raw = crate::repo::report::citations_of_report(&conn, id).map_err(|e| e.to_string())?;
+    let citations = raw
+        .iter()
+        .map(|(loc, c)| {
+            let (source_title, source_url) = resolve_citation_source(&conn, c);
+            CitationView {
+                section_id: loc.section_id,
+                position: loc.position,
+                id: c.id,
+                uid: c.uid.clone(),
+                source_type: c.source_type.clone(),
+                source_id: c.source_id.clone(),
+                locator: c.locator.clone(),
+                snippet: c.snippet.clone(),
+                confidence: c.confidence,
+                captured_at: c.captured_at.clone(),
+                source_title,
+                source_url,
+            }
+        })
+        .collect();
+    Ok(Some(ReportDetail { report, template_name, sections, citations }))
+}
+
+/// 报告列表（不带筛选条件时 statuses/template 都传 None）。
+#[tauri::command]
+pub fn list_reports(
+    state: State<'_, DbState>,
+    statuses: Option<Vec<String>>,
+    template: Option<String>,
+    limit: Option<i64>,
+    offset: Option<i64>,
+) -> Result<Vec<crate::repo::report::Report>, String> {
+    let conn = state.0.lock().map_err(|_| "数据库锁异常")?;
+    let empty: Vec<String> = Vec::new();
+    crate::repo::report::list(
+        &conn,
+        statuses.as_deref().unwrap_or(&empty),
+        template.as_deref(),
+        limit.unwrap_or(50).clamp(1, 500),
+        offset.unwrap_or(0).max(0),
+    )
+    .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+pub fn report_stats(
+    state: State<'_, DbState>,
+) -> Result<crate::repo::report::ReportStats, String> {
+    let conn = state.0.lock().map_err(|_| "数据库锁异常")?;
+    crate::repo::report::stats(&conn).map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+pub fn update_report(
+    state: State<'_, DbState>,
+    id: i64,
+    title: Option<String>,
+    status: Option<String>,
+    config: Option<serde_json::Value>,
+    materials: Option<serde_json::Value>,
+) -> Result<bool, String> {
+    let conn = state.0.lock().map_err(|_| "数据库锁异常")?;
+    let changed = crate::repo::report::patch(
+        &conn,
+        id,
+        title.as_deref(),
+        status.as_deref(),
+        config.as_ref(),
+        materials.as_ref(),
+    )
+    .map_err(|e| e.to_string())?;
+    if changed {
+        emit_report_changed();
+    }
+    Ok(changed)
+}
+
+#[tauri::command]
+pub fn delete_report(state: State<'_, DbState>, id: i64) -> Result<bool, String> {
+    let conn = state.0.lock().map_err(|_| "数据库锁异常")?;
+    let removed = crate::repo::report::delete(&conn, id).map_err(|e| e.to_string())?;
+    if removed {
+        emit_report_changed();
+    }
+    Ok(removed)
+}
+
+#[tauri::command]
+pub fn add_report_section(
+    state: State<'_, DbState>,
+    report_id: i64,
+    parent_id: Option<i64>,
+    title: String,
+    outline: Option<String>,
+    content: Option<String>,
+    order_index: Option<i64>,
+    evidence_gaps: Option<serde_json::Value>,
+) -> Result<i64, String> {
+    if title.trim().is_empty() {
+        return Err("章节标题不能为空".into());
+    }
+    let conn = state.0.lock().map_err(|_| "数据库锁异常")?;
+    let id = crate::repo::report::add_section(
+        &conn,
+        report_id,
+        parent_id,
+        title.trim(),
+        outline.as_deref().unwrap_or(""),
+        content.as_deref().unwrap_or(""),
+        order_index,
+        evidence_gaps.as_ref(),
+    )
+    .map_err(|e| e.to_string())?;
+    emit_report_changed();
+    Ok(id)
+}
+
+#[tauri::command]
+#[allow(clippy::too_many_arguments)]
+pub fn update_report_section(
+    state: State<'_, DbState>,
+    report_id: i64,
+    section_id: i64,
+    title: Option<String>,
+    outline: Option<String>,
+    content: Option<String>,
+    order_index: Option<i64>,
+    evidence_gaps: Option<serde_json::Value>,
+) -> Result<bool, String> {
+    let conn = state.0.lock().map_err(|_| "数据库锁异常")?;
+    let changed = crate::repo::report::update_section(
+        &conn,
+        report_id,
+        section_id,
+        title.as_deref(),
+        outline.as_deref(),
+        content.as_deref(),
+        order_index,
+        evidence_gaps.as_ref(),
+    )
+    .map_err(|e| e.to_string())?;
+    if changed {
+        emit_report_changed();
+    }
+    Ok(changed)
+}
+
+#[tauri::command]
+pub fn delete_report_section(
+    state: State<'_, DbState>,
+    report_id: i64,
+    section_id: i64,
+) -> Result<bool, String> {
+    let conn = state.0.lock().map_err(|_| "数据库锁异常")?;
+    let removed =
+        crate::repo::report::delete_section(&conn, report_id, section_id).map_err(|e| e.to_string())?;
+    if removed {
+        emit_report_changed();
+    }
+    Ok(removed)
+}
+
+/// 拖拽排序整批落库（同事务，不会只改一半）。
+#[tauri::command]
+pub fn reorder_report_sections(
+    state: State<'_, DbState>,
+    report_id: i64,
+    ordered_ids: Vec<i64>,
+) -> Result<(), String> {
+    let conn = state.0.lock().map_err(|_| "数据库锁异常")?;
+    crate::repo::report::reorder_sections(&conn, report_id, &ordered_ids).map_err(|e| e.to_string())?;
+    emit_report_changed();
+    Ok(())
+}
+
+#[tauri::command]
+pub fn create_report_version(
+    state: State<'_, DbState>,
+    report_id: i64,
+    description: Option<String>,
+) -> Result<i64, String> {
+    let conn = state.0.lock().map_err(|_| "数据库锁异常")?;
+    let id = crate::repo::report::create_version(
+        &conn,
+        report_id,
+        description.as_deref().unwrap_or(""),
+    )
+    .map_err(|e| e.to_string())?;
+    emit_report_changed();
+    Ok(id)
+}
+
+#[tauri::command]
+pub fn list_report_versions(
+    state: State<'_, DbState>,
+    report_id: i64,
+) -> Result<Vec<crate::repo::report::Version>, String> {
+    let conn = state.0.lock().map_err(|_| "数据库锁异常")?;
+    crate::repo::report::list_versions(&conn, report_id).map_err(|e| e.to_string())
+}
+
+/// 恢复版本。**恢复前会自动备份当前状态**（在同一事务里），用户不会丢数据。
+#[tauri::command]
+pub fn restore_report_version(
+    state: State<'_, DbState>,
+    report_id: i64,
+    version_id: i64,
+) -> Result<bool, String> {
+    let conn = state.0.lock().map_err(|_| "数据库锁异常")?;
+    let ok =
+        crate::repo::report::restore_version(&conn, report_id, version_id).map_err(|e| e.to_string())?;
+    if ok {
+        emit_report_changed();
+    }
+    Ok(ok)
+}
+
+#[tauri::command]
+pub fn delete_report_version(
+    state: State<'_, DbState>,
+    report_id: i64,
+    version_id: i64,
+) -> Result<bool, String> {
+    let conn = state.0.lock().map_err(|_| "数据库锁异常")?;
+    let removed =
+        crate::repo::report::delete_version(&conn, report_id, version_id).map_err(|e| e.to_string())?;
+    if removed {
+        emit_report_changed();
+    }
+    Ok(removed)
+}
+
+/// 生成/改写单个章节（M2-B）：拼 prompt → 调模型 → 解析 → **核验引文** → 落库。
+///
+/// 口径要点：
+/// - **不用独立 system 消息**：底座既有口径（见 `ai_transform_note` 与
+///   `report_ai::build_section_messages` 的注释）。本地模型对 system 支持参差，
+///   被静默忽略时表现为「报告看着正常、引文全是编的」，极难察觉。
+/// - **流式下发**：章节正文动辄几千字，非流式要等十几秒才有反馈。
+/// - **核验在落库前**：`verify_citations` 把 snippet 对不上材料的引文标成低置信度，
+///   界面据此提示「此出处未能核验」。这是挡 AI 编造出处的唯一机制，
+///   放在落库之后就没人会再去查了。
+/// - **质量不达标不静默重试**：把 issues 回给界面由用户决定，
+///   自动修订只在 `report_max_revision_rounds > 0` 时做一轮。
+#[tauri::command]
+pub async fn generate_report_section(
+    state: State<'_, DbState>,
+    report_id: i64,
+    section_id: i64,
+    operation: Option<String>,
+    style: Option<String>,
+    on_event: tauri::ipc::Channel<crate::chat::ChatStreamEvent>,
+) -> Result<serde_json::Value, String> {
+    // 1) 取报告与章节（短持锁：DB 段读完就放，模型请求在锁外）
+    let (report, section) = {
+        let conn = state.0.lock().map_err(|_| "数据库锁异常")?;
+        let report = crate::repo::report::get(&conn, report_id)
+            .map_err(|e| e.to_string())?
+            .ok_or_else(|| format!("报告不存在: {report_id}"))?;
+        let sections = crate::repo::report::sections(&conn, report_id).map_err(|e| e.to_string())?;
+        let section = sections
+            .into_iter()
+            .find(|s| s.id == section_id)
+            .ok_or_else(|| format!("章节不存在: {section_id}"))?;
+        (report, section)
+    };
+
+    // 2) 材料：从报告的 materials JSON 里取（captures / chunks 等数组），编号从 1 起。
+    //    模型只能引用**给了它的**材料，所以材料清单必须与 prompt 里列的一致。
+    let mats = collect_report_materials(&report.materials);
+
+    let cfg = crate::report_ai::QualityConfig::load();
+    let prompt = crate::report_ai::build_section_prompt(
+        operation.as_deref(),
+        &report.title,
+        &section.title,
+        &section.outline,
+        &section.content,
+        style.as_deref(),
+        &mats,
+        &cfg,
+    );
+    let messages = crate::report_ai::build_section_messages(&prompt);
+
+    // 3) 选模型（沿用速记 AI 的既有解析：平台额度 / 自备 / 默认回落）
+    let app_cfg = config::load();
+    let model = resolve_note_ai_model(&app_cfg.chat_models, &app_cfg.note_ai_model)?;
+    log::info!("报告章节生成使用模型: {}（报告 {report_id} 章节 {section_id}）", model.model);
+
+    // 4) 流式调用：正文逐块下发给界面
+    let mut reply = String::new();
+    let chunk_sender = on_event.clone();
+    crate::chat::stream_chat(&model, &messages, &mut reply, |delta| {
+        chunk_sender
+            .send(crate::chat::ChatStreamEvent::Chunk { content: delta })
+            .map_err(|e| e.to_string())
+    })
+    .await?;
+    if reply.trim().is_empty() {
+        return Err("模型未返回任何内容".into());
+    }
+
+    // 5) 解析 + 核验（纯逻辑，可单测的部分都在 report_ai 里）
+    let parsed = crate::report_ai::parse_section_output(&reply, &mats);
+    let quality = crate::report_ai::evaluate_quality(&parsed.content, &cfg);
+    let store_citations = crate::report_ai::citations_for_store(&parsed);
+
+    // 6) 落库：正文 + 证据缺口 + **引文**。
+    //    三者同一次持锁完成：引文与正文必须一致——正文说 [M1] 引了某来源，
+    //    库里就得有那条引文。分两次持锁会让中途失败留下「有正文没引文」的章节。
+    {
+        let conn = state.0.lock().map_err(|_| "数据库锁异常")?;
+        crate::repo::report::update_section(
+            &conn,
+            report_id,
+            section_id,
+            None,
+            None,
+            Some(&parsed.content),
+            None,
+            Some(&serde_json::Value::Array(parsed.evidence_gaps.clone())),
+        )
+        .map_err(|e| e.to_string())?;
+        // 引文落库失败**不推翻整次生成**：正文是用户要的主要产物，已经写进去了；
+        // 引文缺失会让导出的参考文献少条目，但报告仍可读。记日志让问题可被发现，
+        // 并把 structured/citation 数量回给界面，由用户决定是否重试这一章。
+        if let Err(e) = persist_section_citations(&conn, report_id, section_id, &mats, &parsed.citations) {
+            log::error!("报告 {report_id} 章节 {section_id} 引文落库失败（正文已保存）: {e}");
+        }
+    }
+    emit_report_changed();
+
+    Ok(serde_json::json!({
+        "content": parsed.content,
+        "citations": store_citations,
+        "evidenceGaps": parsed.evidence_gaps,
+        "structured": parsed.structured,
+        "quality": quality,
+        "model": model.model,
+    }))
+}
+
+/// 从报告的 materials JSON 里收集材料，编号从 1 起（prompt 里的 `[M{n}]` 与之一致）。
+///
+/// 材料来源是 Oracle 那套结构（captures / chunks / externalChunks / entities / tasks 等数组），
+/// 底座的报告材料还会包含笔记与待办——这里按「有 title/summary/content 的对象」通用处理，
+/// 不为每种来源写一个分支：来源再多，喂给模型的形态都一样是「标题 + 正文」。
+fn collect_report_materials(
+    materials: &serde_json::Value,
+) -> Vec<crate::report_ai::Material> {
+    let mut out: Vec<crate::report_ai::Material> = Vec::new();
+    let Some(obj) = materials.as_object() else {
+        return out;
+    };
+    for (group, value) in obj {
+        let Some(arr) = value.as_array() else { continue };
+        for item in arr {
+            let (title, summary, content, explicit_type, source_id) = match item {
+                serde_json::Value::String(s) => (
+                    String::new(),
+                    s.clone(),
+                    s.clone(),
+                    String::new(),
+                    String::new(),
+                ),
+                serde_json::Value::Object(o) => {
+                    let get = |k: &str| {
+                        o.get(k)
+                            .and_then(serde_json::Value::as_str)
+                            .unwrap_or("")
+                            .to_string()
+                    };
+                    (get("title"), get("summary"), get("content"), get("source_type"), get("source_id"))
+                }
+                _ => continue,
+            };
+            if summary.trim().is_empty() && content.trim().is_empty() {
+                continue; // 空材料不占编号：占了模型就会去引用一条没内容的材料
+            }
+            // source_type 必须落在 citation 的 CHECK 枚举里，否则落库直接被拒。
+            // 优先级：材料自带的 > 由分组名推断。分组名是 Oracle 的词汇（captures/chunks），
+            // 不是 citation 的枚举值——直接把分组名当类型写进去，一条引文都存不下。
+            let source_type = if !explicit_type.trim().is_empty() {
+                explicit_type
+            } else {
+                group_to_source_type(group).to_string()
+            };
+            // source_id 缺省时用分组名 + 序号兜底：至少保证同源判定有稳定的 key。
+            // 真实来源（笔记 id / capture_id / URL）应由上游填，这里只是不让它为空。
+            let source_id = if source_id.trim().is_empty() {
+                format!("{group}:{}", out.len() + 1)
+            } else {
+                source_id
+            };
+            out.push(crate::report_ai::Material {
+                index: (out.len() + 1) as i64,
+                title,
+                summary,
+                content,
+                source_type,
+                source_id,
+            });
+        }
+    }
+    out
+}
+
+/// Oracle 的材料分组名 → `citation.source_type` 枚举值。
+///
+/// 两套词汇不通用：分组名描述「材料来自哪个数组」，source_type 描述「引文指向哪类实体」。
+/// 未登记的分组统一按 capture 处理（最贴近「用户攒下来的原始记录」这个语义）。
+fn group_to_source_type(group: &str) -> &'static str {
+    match group {
+        "captures" => "capture",
+        "chunks" | "local_chunks" => "local_file_chunk",
+        "external_chunks" => "external_rag_chunk",
+        "entities" => "external_kg_node",
+        "tasks" => "todo",
+        "notes" => "note",
+        "memories" => "memory",
+        "web" | "web_search" => "web",
+        _ => "capture",
+    }
+}
+
+/// 把模型产出并经核验的引文**写进库**（`citation` + `report_citation`）。
+///
+/// 这是引文溯源链的闭环点：`[M{index}]` 是模型的局部编号，只有在这里才被翻译成
+/// 「哪条来源、第几位」。不接这一步，`report_citation` 永远是空表，
+/// 导出的参考文献列表也就是空的——正文看着正常，实际没有任何可追溯的出处。
+///
+/// 只落**该章节实际引用到的**引文：`parsed.citations` 已由解析层按正文标记筛过，
+/// 模型在元数据里多报的引文不会进库（否则参考文献会出现正文从没引用的条目）。
+///
+/// 走 `replace_citations` 整批替换而不是逐条 attach：**重新生成一个章节时，
+/// 上一次留下的引文必须一起消失**。逐条 attach 会让旧引文越积越多，
+/// 参考文献里出现正文早已不再引用的条目，而用户看不出哪些是过期的。
+fn persist_section_citations(
+    conn: &Connection,
+    report_id: i64,
+    section_id: i64,
+    mats: &[crate::report_ai::Material],
+    citations: &[crate::report_ai::CitationClaim],
+) -> Result<(), String> {
+    let mut ids: Vec<i64> = Vec::new();
+    for c in citations.iter() {
+        // 模型给的 index 要能对上给了它的材料；对不上就跳过（不编造一条来源不明的引文）
+        let Some(m) = mats.iter().find(|m| m.index == c.material_index) else {
+            log::warn!(
+                "报告 {report_id} 章节 {section_id}：引文指向不存在的材料 M{}",
+                c.material_index
+            );
+            continue;
+        };
+        let cid = crate::repo::report::insert_citation(
+            conn,
+            &m.source_type,
+            &m.source_id,
+            &c.location,
+            &c.snippet,
+            Some(c.confidence),
+        )
+        .map_err(|e| e.to_string())?;
+        // **不去重**：落库顺序必须与正文里的 `[M{n}]` 位置严格一一对应。
+        // 同一来源被本章引两次时，若在这里去重压成一条，position 就整体前移，
+        // 正文里的 `[M2]` 会在导出时指向错误的引文——参考文献看起来对、实际张冠李戴。
+        // 同源合并是导出阶段 `report_export::normalize` 的职责（它按 source_key 归并），
+        // 不是存储阶段的职责。主键含 position，重复 cid 落在不同位置本就不冲突。
+        ids.push(cid);
+    }
+    crate::repo::report::replace_citations(conn, report_id, section_id, &ids)
+        .map_err(|e| e.to_string())
+}
+
+/// 导出报告（M2-C）：markdown / html / pdf 三种格式。
+///
+/// **PDF 复用底座的 `export_render::render_pdf_with_fallback`**（WebView2 原生矢量 PDF，
+/// 文字可选中可搜索），不照搬 Oracle 自己拼 docx 的路线：底座已经把建窗时机、
+/// 页面加载检测、格式解码这些坑修稳了，重复实现等于再踩一遍（见 M2 方案 §1(1)）。
+///
+/// 锁纪律与 `export_note_file` 一致：**锁内只读 DB，文件 IO 与 PDF 渲染全在锁外**。
+/// 一次 PDF 要几秒，持锁会把整个工作台冻住。
+///
+/// 导出前必做引文规范化（`report_export::normalize`）：正文里的 `[M{n}]` 是模型产的
+/// 章节局部编号，直接导出会让参考文献出现重复条目、编号跳号；规范化后才得到
+/// 「同源合并、按首次出现顺序连续编号」的读者可用形态。
+#[tauri::command]
+pub async fn export_report(
+    app: tauri::AppHandle,
+    state: State<'_, DbState>,
+    report_id: i64,
+    format: String,
+    path: String,
+) -> Result<String, String> {
+    // 1) 锁内读齐所有素材
+    let (report, sections, citations, bib_sources) = {
+        let conn = state.0.lock().map_err(|_| "数据库锁异常")?;
+        let report = crate::repo::report::get(&conn, report_id)
+            .map_err(|e| e.to_string())?
+            .ok_or_else(|| format!("报告不存在: {report_id}"))?;
+        let sections = crate::repo::report::sections(&conn, report_id).map_err(|e| e.to_string())?;
+        let raw = crate::repo::report::citations_of_report(&conn, report_id)
+            .map_err(|e| e.to_string())?;
+        // 引文要带上来源实体的标题/URL：规范化与参考文献渲染都靠它们
+        let mut bib_sources: Vec<crate::report_export::CitationRow> = Vec::new();
+        for (loc, c) in raw.iter() {
+            let (title, url) = resolve_citation_source(&conn, c);
+            bib_sources.push(crate::report_export::CitationRow {
+                section_id: loc.section_id,
+                position: loc.position,
+                source_type: c.source_type.clone(),
+                source_id: c.source_id.clone(),
+                locator: c.locator.clone(),
+                snippet: c.snippet.clone(),
+                title,
+                url,
+            });
+        }
+        (report, sections, raw, bib_sources)
+    };
+
+    // 2) 锁外：规范化引文 + 渲染
+    let ordered: Vec<(i64, String)> = sections
+        .iter()
+        .map(|s| (s.id, s.content.clone()))
+        .collect();
+    let norm = crate::report_export::normalize(&ordered, &bib_sources);
+    // 章节正文换成重编号后的版本（按 section_id 对回去）
+    let content_by_id: std::collections::HashMap<i64, &String> =
+        norm.contents.iter().map(|(id, c)| (*id, c)).collect();
+    let rendered: Vec<(Option<String>, String)> = sections
+        .iter()
+        .map(|s| {
+            // get 返回 Option<&&String>：闭包参数是 &&String，用 as_str 逐层解引用
+            let body = content_by_id
+                .get(&s.id)
+                .map(|c| (*c).as_str())
+                .unwrap_or(s.content.as_str());
+            (Some(s.title.clone()), body.to_string())
+        })
+        .collect();
+    let material_summary = material_summary_of(&report.materials);
+    let md = crate::report_export::render_markdown(
+        &report.title,
+        &crate::repo::report::template_name(&report.template),
+        status_label(&report.status),
+        &report.updated_at,
+        &material_summary,
+        &rendered,
+        &norm.bibliography,
+    );
+
+    let target = std::path::PathBuf::from(&path);
+    match format.as_str() {
+        "markdown" => {
+            let out = if target
+                .file_name()
+                .and_then(|s| s.to_str())
+                .map(|s| s.to_ascii_lowercase().ends_with(".md"))
+                .unwrap_or(false)
+            {
+                target.clone()
+            } else {
+                std::path::PathBuf::from(format!("{path}.md"))
+            };
+            tokio::fs::write(&out, md.as_bytes())
+                .await
+                .map_err(|e| format!("写入 Markdown 失败: {e}"))?;
+            Ok(out.display().to_string())
+        }
+        "html" | "pdf" => {
+            // HTML 正文：段落化 + 引用角标（对齐 Oracle 的「HTML 带引用标记」不变式）
+            let body = report_html_body(&md);
+            let doc = crate::note_io::export_document_html(&report.title, &body);
+            if format == "html" {
+                let out = if target
+                    .file_name()
+                    .and_then(|s| s.to_str())
+                    .map(|s| s.to_ascii_lowercase().ends_with(".html"))
+                    .unwrap_or(false)
+                {
+                    target.clone()
+                } else {
+                    std::path::PathBuf::from(format!("{path}.html"))
+                };
+                tokio::fs::write(&out, doc.as_bytes())
+                    .await
+                    .map_err(|e| format!("写入 HTML 失败: {e}"))?;
+                return Ok(out.display().to_string());
+            }
+            // PDF 走 WebView2 打印管线：必须 block_in_place（内部是同步 COM 调用），
+            // 与 note_io 的 PDF 导出同一口径
+            tokio::task::block_in_place(|| -> Result<String, String> {
+                let out = if target
+                    .file_name()
+                    .and_then(|s| s.to_str())
+                    .map(|s| s.to_ascii_lowercase().ends_with(".pdf"))
+                    .unwrap_or(false)
+                {
+                    target.clone()
+                } else {
+                    std::path::PathBuf::from(format!("{path}.pdf"))
+                };
+                crate::export_render::render_pdf_with_fallback(&app, &doc, &out)?;
+                Ok(out.display().to_string())
+            })
+        }
+        other => Err(format!("不支持的导出格式：{other}")),
+    }
+}
+
+/// 把规范化后的 Markdown 转成 HTML 正文（段落化 + 引用角标）。
+///
+/// 不引入 Markdown 渲染器：报告正文是模型产出的**散文**，结构就是「标题 + 段落」，
+/// 用 `## ` / `### ` 与空行分段足够；真要完整 Markdown 支持（表格、代码块、列表嵌套）
+/// 得把 note 那套 Milkdown 渲染拉进来，对导出场景是过重的依赖。
+/// 需要完整保真的用户可以直接导 markdown，或把 HTML 交给浏览器打印。
+fn report_html_body(md: &str) -> String {
+    let mut out = String::with_capacity(md.len() + 64);
+    for block in md.split("\n\n") {
+        let b = block.trim();
+        if b.is_empty() {
+            continue;
+        }
+        if let Some(h) = b.strip_prefix("### ") {
+            out.push_str(&format!("<h3>{}</h3>\n", crate::note_io::html_escape(h)));
+        } else if let Some(h) = b.strip_prefix("## ") {
+            out.push_str(&format!("<h2>{}</h2>\n", crate::note_io::html_escape(h)));
+        } else if let Some(h) = b.strip_prefix("# ") {
+            out.push_str(&format!("<h1>{}</h1>\n", crate::note_io::html_escape(h)));
+        } else if b == "---" {
+            out.push_str("<hr>\n");
+        } else {
+            // 普通段落：引用标记 [n] 要变角标，其余按 HTML 转义
+            let escaped = crate::report_export::citation_superscript(b);
+            out.push_str(&format!("<p>{escaped}</p>\n"));
+        }
+    }
+    out
+}
+
+/// 引文来源的显示名与 URL：按 source_type 回到对应实体查。
+///
+/// 查不到就回退 source_id：参考文献列表**必须有条目**，宁可显示一个生硬的 id
+/// 也不能让某条引文在列表里凭空消失——那会让读者以为正文的引用是假的。
+fn resolve_citation_source(
+    conn: &Connection,
+    c: &crate::repo::report::Citation,
+) -> (String, Option<String>) {
+    match c.source_type.as_str() {
+        // note::get / todo::get 返回 Result<T>：**查不到是 Err(QueryReturnedNoRows)**，
+        // 不是 Ok(None)。所以用 .ok() 把 Err 吞掉再取字段——不能写 if let Ok(Some(..))。
+        "note" => {
+            let id: Option<i64> = c.source_id.parse().ok();
+            if let Some(id) = id {
+                if let Ok(n) = crate::repo::note::get(conn, id) {
+                    return (n.title, None);
+                }
+            }
+            (c.source_id.clone(), None)
+        }
+        "todo" => {
+            let id: Option<i64> = c.source_id.parse().ok();
+            if let Some(id) = id {
+                if let Ok(t) = crate::repo::todo::get(conn, id) {
+                    return (t.title, None);
+                }
+            }
+            (c.source_id.clone(), None)
+        }
+        // web 来源的 URL 就存在 source_id 里（见 repo::report 的 insert_citation 用法）。
+        // 兜底分支若把 URL 当 title、url 返回 None，前端的网页引文就点不开——
+        // 这里把 source_id 同时作为 URL 返回，标题用 host 更像人看的名字。
+        "web" => {
+            let url = c.source_id.clone();
+            let host = url
+                .split("//")
+                .nth(1)
+                .unwrap_or(url.as_str())
+                .split('/')
+                .next()
+                .unwrap_or(url.as_str())
+                .to_string();
+            let title = if host.trim().is_empty() { url.clone() } else { host };
+            (title, Some(url))
+        }
+        // 记忆类来源的主键本身就是可读文本（ULID 形状），标题用内容前段更合适：
+        // 但 citation 表没存内容，这里回退 source_id，界面靠 snippet 展示
+        _ => (c.source_id.clone(), None),
+    }
+}
+
+/// 报告状态 → 中文标签（对齐 Oracle 的 getStatusLabel）。
+fn status_label(status: &str) -> &'static str {
+    match status {
+        "drafting" => "起草中",
+        "reviewing" => "审阅中",
+        "done" => "已完成",
+        _ => "未知",
+    }
+}
+
+/// 材料概览（报告头那句「基于 N 条记录、M 段内容 生成」）。
+fn material_summary_of(materials: &serde_json::Value) -> String {
+    let Some(obj) = materials.as_object() else {
+        return String::new();
+    };
+    let label = |k: &str| -> Option<String> {
+        obj.get(k)
+            .and_then(|v| v.as_array())
+            .filter(|a| !a.is_empty())
+            .map(|a| format!("{} 条{}", a.len(), group_label(k)))
+    };
+    let mut parts: Vec<String> = Vec::new();
+    for k in ["captures", "chunks", "external_chunks", "entities", "tasks", "notes", "memories"] {
+        if let Some(p) = label(k) {
+            parts.push(p);
+        }
+    }
+    parts.join("、")
+}
+
+fn group_label(group: &str) -> &'static str {
+    match group {
+        "captures" => "记录",
+        "chunks" => "段工作文件",
+        "external_chunks" => "段知识库内容",
+        "entities" => "个知识实体",
+        "tasks" => "项待办",
+        "notes" => "篇笔记",
+        "memories" => "条记忆",
+        _ => "条材料",
+    }
+}
+
+/// 固化并发登记的 RAII 守卫。
+///
+/// `end()` 漏掉一次的后果比普通资源泄漏严重：**该会话永久不能再固化**
+/// （in-flight 集合里永远留着它的 id）。而固化有多条提前 return 路径
+/// （无 working、模型失败、提交出错），手动在每条路径调 end() 迟早漏一条。
+/// 用 Drop 保证「登记过就一定释放」，与锁 guard 同一思路。
+struct ConsolidationGuard {
+    session_id: String,
+}
+
+impl ConsolidationGuard {
+    /// 尝试占用该会话的固化名额。返回 `None` = 已有固化在跑。
+    fn acquire(session_id: &str) -> Option<Self> {
+        if crate::memory_consolidate::begin(session_id) {
+            Some(Self { session_id: session_id.to_string() })
+        } else {
+            None
+        }
+    }
+}
+
+impl Drop for ConsolidationGuard {
+    fn drop(&mut self) {
+        crate::memory_consolidate::end(&self.session_id);
+    }
+}
+
+/// 固化一次会话：把 working（会话临时上下文）经模型总结成 episodic 摘要 +
+/// 高价值 semantic 事实，然后清掉 working。
+///
+/// **它解决的问题**：working 层按 50 条滚动淘汰、只进不出。没有固化，
+/// 一段对话的上下文永远沉淀不下来——用户上周定的约定、这次讨论的结论，
+/// 过 50 条就被无声删掉。这是记忆能不能真正「长期」的关键一环。
+///
+/// 口径（逐条对齐 Oracle consolidateSession，理由见 memory_consolidate 模块注释）：
+/// - **模型失败 → 保留 working、不伪装成功**。绝不能因为模型挂了就把 working 删了，
+///   那是把用户上下文无声吃掉。返回 `working_retained=true` 让调用方知道没固化成。
+/// - **semantic 只沉淀可信类别**（用户明确陈述的事实 / 已核验知识 / 用户确认的结论），
+///   且 importance ≥ 0.5、最多 5 条。否则模型一次随口推测就被永久记成「用户偏好」。
+/// - **同会话并发只调一次模型**（RAII 守卫防重入，见 ConsolidationGuard）。
+/// - **三步同事务**：插 episodic + 插 semantic + 删 working（见 commit_consolidation）。
+///
+/// 锁纪律：读 working 短持锁 → 模型调用在**锁外**（一次要几秒，持锁会冻住整个工作台）
+/// → 提交再持锁。与 embedding worker、报告生成同一口径。
+///
+/// 受**写入子开关**约束（`memory_learn_enabled`）：固化本质是「让 AI 学会记住东西」，
+/// 属于写行为。用户关了写入只留读取时，固化不该偷偷把对话沉淀成永久记忆。
+#[tauri::command]
+pub async fn consolidate_memory_session(
+    state: State<'_, DbState>,
+    session_id: String,
+) -> Result<serde_json::Value, String> {
+    if !crate::embedding::memory_learn_enabled() {
+        crate::memory_telemetry::record(
+            crate::memory_telemetry::op::CONSOLIDATION,
+            crate::memory_telemetry::Status::Skipped,
+            Some("learn_disabled"),
+        );
+        return Err("记忆写入已关闭：AI 不能把对话固化成长期记忆。若需要，请在「设置 → AI 助手 → 记忆」里开启「允许 AI 学习新记忆」。".into());
+    }
+    let session_id = session_id.trim().to_string();
+    if session_id.is_empty() {
+        return Err("会话 id 不能为空".into());
+    }
+
+    // 防重入：同会话已有固化在跑就直接返回，不再调模型（否则同一段对话被摘要两遍，
+    // episodic 层堆出两条几乎一样的摘要）
+    let Some(_guard) = ConsolidationGuard::acquire(&session_id) else {
+        crate::memory_telemetry::record(
+            crate::memory_telemetry::op::CONSOLIDATION,
+            crate::memory_telemetry::Status::Skipped,
+            Some("already_running"),
+        );
+        return Ok(serde_json::json!({
+            "skipped": "already_running",
+            "episodicCreated": false,
+            "semanticStored": 0,
+            "workingCleared": 0,
+            "workingRetained": true,
+        }));
+    };
+
+    // 1) 锁内取 working（最近 20 条，时间正序）
+    let items: Vec<crate::memory_consolidate::WorkingItem> = {
+        let conn = state.0.lock().map_err(|_| "数据库锁异常")?;
+        let rows = crate::repo::memory::recent_working_ordered(
+            &conn,
+            &session_id,
+            crate::memory_consolidate::MAX_WORKING_PER_SESSION,
+        )
+        .map_err(|e| e.to_string())?;
+        rows.into_iter()
+            .map(|w| crate::memory_consolidate::WorkingItem {
+                content: w.content,
+                metadata: w.metadata,
+                importance: w.importance,
+            })
+            .collect()
+    };
+    if items.is_empty() {
+        // 没东西可固化不是错误：新会话/已固化过的会话走到这里很正常
+        crate::memory_telemetry::record(
+            crate::memory_telemetry::op::CONSOLIDATION,
+            crate::memory_telemetry::Status::Skipped,
+            Some("no_working"),
+        );
+        return Ok(serde_json::json!({
+            "skipped": "no_working",
+            "episodicCreated": false,
+            "semanticStored": 0,
+            "workingCleared": 0,
+            "workingRetained": false,
+        }));
+    }
+
+    // 2) 拼 prompt（锁外）
+    let joined = crate::memory_consolidate::join_working(&items);
+    let compact = crate::memory_consolidate::compact_input(
+        &joined,
+        crate::memory_consolidate::INPUT_LIMIT,
+    );
+    let prompt = crate::memory_consolidate::build_summary_prompt(&compact);
+
+    // 3) 调模型。失败 → 保留 working、不伪装成功。
+    //    模型解析不出来时 memory_consolidate 内部已回退成「用原文当摘要」，
+    //    所以这里只有「网络/配置层失败」才会走到 retain 分支。
+    let summary = {
+        let cfg = config::load();
+        let model = match resolve_note_ai_model(&cfg.chat_models, &cfg.note_ai_model) {
+            Ok(m) => m,
+            Err(e) => {
+                log::warn!("会话 {session_id} 固化保留 working：模型不可用（{e}）");
+                return Ok(retained("model_unavailable", &e));
+            }
+        };
+        let messages = vec![ChatMessage {
+            id: 0,
+            session_id: 0,
+            turn_id: None,
+            role: "user".into(),
+            content: prompt,
+            tool_calls: None,
+            tool_call_id: None,
+            tool_name: None,
+            tool_status: None,
+            created_at: String::new(),
+        }];
+        let mut reply = String::new();
+        // 摘要是事实归纳不是创作：on_chunk 丢弃增量（调用方不需要流式看摘要过程）
+        if let Err(e) = crate::chat::stream_chat(&model, &messages, &mut reply, |_| Ok(())).await {
+            log::warn!("会话 {session_id} 固化保留 working：模型调用失败（{e}）");
+            return Ok(retained("model_call_failed", &e));
+        }
+        if reply.trim().is_empty() {
+            log::warn!("会话 {session_id} 固化保留 working：模型返回空内容");
+            // 单独一个码：M1-F 实测本地小模型常把推理放进 reasoning、content 留空，
+            // 所以 empty_content 很可能**不是偶发而是主力失败模式**。
+            // 与 model_call_failed 混在一起就看不出这个规律，也就不会去改 prompt 迁就模型。
+            return Ok(retained("empty_content", "模型未返回任何内容"));
+        }
+        // 解析不出来时回退成原文摘要（至少留个可检索的轮廓），不判失败
+        match crate::memory_consolidate::parse_summary(&reply, &compact) {
+            Some(s) => s,
+            None => {
+                log::warn!("会话 {session_id} 固化保留 working：摘要解析失败且无回退内容");
+                return Ok(retained("parse_failed", "摘要解析失败"));
+            }
+        }
+    };
+
+    // 4) 筛 semantic 候选（可信类别 + importance 下限 + 上限 5 条）
+    let semantics = crate::memory_consolidate::pick_semantic_candidates(&items);
+
+    // 5) 原子提交（重新持锁）
+    let retention = config::load().memory_retention_days;
+    // episodic 的过期时间按保留天数算：固化出来的摘要也該被自動淘汰，
+    // 否則長期下來 episodic 層只進不出，召回候選池會被舊會話摘要灌滿。
+    // retention<=0 = 永久保留（不设 expires_at）。
+    let expires_at = if retention > 0 {
+        chrono::Utc::now()
+            .checked_add_signed(chrono::Duration::days(retention))
+            .map(|t| t.format("%Y-%m-%d %H:%M:%S%.6f").to_string())
+    } else {
+        None
+    };
+    let committed = {
+        let conn = state.0.lock().map_err(|_| "数据库锁异常")?;
+        crate::repo::memory::commit_consolidation(
+            &conn,
+            &session_id,
+            Some(&summary.summary),
+            &serde_json::Value::Array(
+                summary.key_facts.iter().map(|s| serde_json::Value::String(s.clone())).collect(),
+            )
+            .to_string(),
+            &serde_json::Value::Array(
+                summary.topics.iter().map(|s| serde_json::Value::String(s.clone())).collect(),
+            )
+            .to_string(),
+            summary.importance,
+            expires_at.as_deref(),
+            &semantics,
+        )
+        .map_err(|e| format!("固化提交失败: {e}"))?
+    };
+    crate::memory_telemetry::record(
+        crate::memory_telemetry::op::CONSOLIDATION,
+        crate::memory_telemetry::Status::Success,
+        None,
+    );
+    emit_memory_changed();
+    log::info!(
+        "会话 {session_id} 固化完成：episodic={} semantic={} 清 working={}",
+        committed.episodic_created,
+        committed.semantic_stored,
+        committed.working_cleared
+    );
+    Ok(serde_json::json!({
+        "skipped": null,
+        "episodicCreated": committed.episodic_created,
+        "semanticStored": committed.semantic_stored,
+        "workingCleared": committed.working_cleared,
+        "workingRetained": false,
+        "summary": summary.summary,
+        "keyFacts": summary.key_facts,
+        "topics": summary.topics,
+    }))
+}
+
+/// 模型不可用时的返回：明确告诉调用方 working 被保留了（不是失败被吞掉）。
+/// 固化失败的统一返回。
+///
+/// `code` 是**稳定的机器码**（用于埋点聚合），`reason` 是给人看的中文说明。
+/// 两者必须分开：reason 是自由文本、会随措辞改动，拿它当聚合 key
+/// 会让「模型调用失败」和「调用模型失败」变成两条统计，分布就散了。
+fn retained(code: &str, reason: &str) -> serde_json::Value {
+    crate::memory_telemetry::record(
+        crate::memory_telemetry::op::CONSOLIDATION,
+        crate::memory_telemetry::Status::Failed,
+        Some(code),
+    );
+    serde_json::json!({
+        "skipped": "summary_unavailable",
+        "reason": reason,
+        "episodicCreated": false,
+        "semanticStored": 0,
+        "workingCleared": 0,
+        // true = 这段对话原样留着，稍后可重试。用户上下文没被吃掉。
+        "workingRetained": true,
+    })
+}
+
+/// 报告变更广播。与记忆同纪律：**先放锁再 emit**——持锁广播会让
+/// 「收到事件就立刻 get_report 刷新」的前端卡在同一把锁上。
+fn emit_report_changed() {
+    if let Some(app) = crate::APP_HANDLE.get() {
+        use tauri::Emitter;
+        let _ = app.emit("report-changed", ());
+    }
+}
+
 /// embedding 模型（M1 记忆地基）：读取当前配置，Key 状态现查钥匙串回填。
 ///
 /// 与 `get_chat_models` 同构，但只有一条：向量空间由 (model, dim) 决定，

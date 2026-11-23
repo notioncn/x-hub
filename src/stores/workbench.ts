@@ -171,6 +171,9 @@ const state = reactive<StoreState>({
     notice_duration_ms: 5000,
     online_enabled: true,
     memory_enabled: true,
+    memory_learn_enabled: true,
+    memory_read_enabled: true,
+    memory_retention_days: 90,
     webview_mem_low_on_hide: true,
     weather_city: '',
     weather_lat: 0,
@@ -2164,6 +2167,30 @@ export function useStore() {
     await tauriApi.saveConfig(state.config)
   }
 
+  /** 记忆写入子开关（M1 隐私分层）：关 = AI 不能存新记忆，但能读历史的。
+   *  与总开关是 AND 关系——总开关关时这个无论真假都无效。 */
+  async function setMemoryLearnEnabled(value: boolean) {
+    state.config.memory_learn_enabled = value
+    if (!isTauri()) return
+    await tauriApi.saveConfig(state.config)
+  }
+
+  /** 记忆读取子开关（M1 隐私分层）：关 = AI 不能检索历史记忆，但能存新的。
+   *  与总开关是 AND 关系。 */
+  async function setMemoryReadEnabled(value: boolean) {
+    state.config.memory_read_enabled = value
+    if (!isTauri()) return
+    await tauriApi.saveConfig(state.config)
+  }
+
+  /** 情景记忆保留天数（M1 隐私分层，默认 90，对齐 Oracle dataRetentionDays）。
+   *  0 = 永久保留不自动淘汰。只影响**未设 expires_at** 的行。 */
+  async function setMemoryRetentionDays(value: number) {
+    state.config.memory_retention_days = Math.max(0, Math.floor(value))
+    if (!isTauri()) return
+    await tauriApi.saveConfig(state.config)
+  }
+
   /** 隐藏窗口降低内存占用（webview_mem：隐藏 Low / 显示 Normal） */
   async function setWebviewMemLowOnHide(value: boolean) {
     state.config.webview_mem_low_on_hide = value
@@ -2414,6 +2441,9 @@ export function useStore() {
     refreshQuote,
     setOnlineEnabled,
     setMemoryEnabled,
+    setMemoryLearnEnabled,
+    setMemoryReadEnabled,
+    setMemoryRetentionDays,
     setWebviewMemLowOnHide,
     setAutoUpdateEnabled,
     setQuoteSource,

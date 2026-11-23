@@ -17,7 +17,9 @@ import {
   type MemoryListView,
   type MemoryKind,
   type MemoryCounts,
+  type ConsolidationResult,
 } from '../../api/tauri';
+import MemoryDiagnostics from './MemoryDiagnostics.vue';
 
 const showToast = inject<(msg: string) => void>('showToast', () => {})
 
@@ -86,6 +88,57 @@ async function removeOne(kind: MemoryKind, id: string) {
     await reload()
   } catch (e) {
     showToast(`删除失败：${e instanceof Error ? e.message : String(e)}`)
+  }
+}
+
+// ---- 会话固化（consolidation）：把一段对话的临时上下文沉淀成长期记忆 ----
+// working 层按 50 条滚动淘汰、只进不出；没有固化，用户上周定的约定、这次讨论的结论
+// 过 50 条就被无声删掉。这里给用户一个主动「记住这段对话」的入口。
+// 按 sessionId 分组：条数多的通常是聊得最久、最值得沉淀的那段。
+const workingBySession = computed(() => {
+  const m = new Map<string, typeof view.value.working>()
+  for (const row of view.value.working) {
+    const list = m.get(row.sessionId) ?? []
+    list.push(row)
+    m.set(row.sessionId, list)
+  }
+  return [...m.entries()]
+    .map(([sessionId, rows]) => ({ sessionId, rows }))
+    .sort((a, b) => b.rows.length - a.rows.length)
+})
+
+// 同一时刻只跑一个固化：后端按会话防重入，但界面也别同时转多个圈让用户分不清
+const consolidating = ref<string | null>(null)
+
+async function consolidateSession(sessionId: string) {
+  if (!isTauri() || consolidating.value !== null) return
+  consolidating.value = sessionId
+  try {
+    const r: ConsolidationResult = await tauriApi.consolidateMemorySession(sessionId)
+    // 四种结果分开报，不能一律「成功」——尤其模型不可用时必须说清数据没被吃掉
+    if (r.skipped === null) {
+      const parts: string[] = []
+      if (r.episodicCreated) parts.push('会话摘要')
+      if (r.semanticStored) parts.push(`${r.semanticStored} 条长期事实`)
+      showToast(
+        parts.length
+          ? `已固化：沉淀了${parts.join(' + ')}，清掉 ${r.workingCleared} 条临时上下文`
+          : `已固化：这段对话没有值得长期保留的事实，临时上下文已清理（${r.workingCleared} 条）`,
+      )
+    } else if (r.skipped === 'no_working') {
+      showToast('这段会话已经没有临时上下文可固化')
+    } else if (r.skipped === 'already_running') {
+      showToast('这段对话正在固化中，请稍候')
+    } else {
+      // summary_unavailable：模型不可用，working 原样保留（后端保证），稍后可重试
+      showToast(`固化没能完成（${r.reason ?? '模型不可用'}）；这段对话的上下文已原样保留，稍后可重试`)
+    }
+    await reload()
+  } catch (e) {
+    // 写入子开关关闭时后端返回 Err，消息本身已指明去哪开启，直接透出
+    showToast(`固化失败：${e instanceof Error ? e.message : String(e)}`)
+  } finally {
+    consolidating.value = null
   }
 }
 
@@ -299,24 +352,42 @@ onBeforeUnmount(() => {
         <span class="mem-group-count">{{ view.counts.working }}</span>
       </button>
       <div v-show="open.working" class="mem-list">
-        <div v-for="row in view.working" :key="row.id" class="mem-item">
-          <div class="mem-item-body">
-            <span class="mem-item-content">{{ row.content }}</span>
-            <span class="mem-item-meta">
-              <span>会话 {{ row.sessionId }}</span>
-              <span>重要度 {{ row.importance.toFixed(2) }}</span>
-              <span>{{ fmtTime(row.createdAt) }}</span>
-            </span>
+        <!-- 按会话分组：每组一个「固化这段对话」按钮，把临时上下文沉淀成长期记忆 -->
+        <div v-for="grp in workingBySession" :key="grp.sessionId" class="mem-session">
+          <div class="mem-session-head">
+            <span class="mem-session-id">会话 {{ grp.sessionId }}</span>
+            <span class="mem-session-count">{{ grp.rows.length }} 条</span>
+            <button
+              class="ghost-btn mem-consolidate"
+              type="button"
+              :disabled="consolidating !== null"
+              :title="consolidating === grp.sessionId ? '正在固化…' : '把这段对话总结成长期记忆并清掉临时上下文'"
+              @click="consolidateSession(grp.sessionId)"
+            >
+              {{ consolidating === grp.sessionId ? '固化中…' : '固化这段对话' }}
+            </button>
           </div>
-          <button class="ghost-btn mem-del" title="删除这条记忆" @click="removeOne('working', row.id)">
-            删除
-          </button>
+          <div v-for="row in grp.rows" :key="row.id" class="mem-item">
+            <div class="mem-item-body">
+              <span class="mem-item-content">{{ row.content }}</span>
+              <span class="mem-item-meta">
+                <span>重要度 {{ row.importance.toFixed(2) }}</span>
+                <span>{{ fmtTime(row.createdAt) }}</span>
+              </span>
+            </div>
+            <button class="ghost-btn mem-del" title="删除这条记忆" @click="removeOne('working', row.id)">
+              删除
+            </button>
+          </div>
         </div>
         <p v-if="!view.working.length" class="mem-empty">
           {{ loading ? '加载中…' : query.trim() ? '没有匹配的记忆' : '还没有工作记忆' }}
         </p>
       </div>
     </div>
+
+    <!-- 诊断区：自检 / 带标注评估 / 埋点聚合。独立成件，理由见组件头部注释 -->
+    <MemoryDiagnostics />
   </div>
 </template>
 
@@ -446,5 +517,45 @@ onBeforeUnmount(() => {
   margin: 6px 0 2px;
   font-size: 0.74rem;
   opacity: 0.55;
+}
+/* 会话分组（consolidation 入口）：每组一个头部条 + 该组的 working 列表 */
+.mem-session {
+  border-top: 1px solid var(--border-soft);
+  padding-top: 8px;
+  margin-top: 8px;
+}
+.mem-session:first-child {
+  border-top: none;
+  margin-top: 0;
+  padding-top: 0;
+}
+.mem-session-head {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  margin-bottom: 6px;
+  font-size: 0.74rem;
+}
+.mem-session-id {
+  flex: 1;
+  min-width: 0;
+  opacity: 0.7;
+  font-weight: 560;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.mem-session-count {
+  opacity: 0.6;
+  flex-shrink: 0;
+}
+.mem-consolidate {
+  flex-shrink: 0;
+  font-size: 0.72rem;
+  border-color: color-mix(in srgb, var(--accent, #5b5bf5) 45%, transparent);
+}
+.mem-consolidate:disabled {
+  opacity: 0.5;
+  cursor: not-allowed;
 }
 </style>

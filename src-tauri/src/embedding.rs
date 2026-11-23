@@ -86,12 +86,26 @@ pub fn spawn_worker(app: AppHandle) {
 /// 一轮：读开关与模型配置 → 取一批任务 → 锁外发网络 → 锁内回写。
 /// 返回本轮处理的任务数（0 = 无事可做，调用方据此决定 sleep 时长）。
 async fn tick(app: &AppHandle) -> Result<usize, String> {
+    // 周期性事件一律用**节流**打点：worker 空闲时每 5 秒一轮，
+    // 无节流的话 200 条缓冲十几分钟就被同一条空转原因刷满，
+    // 把真正要看的偶发降级记录全挤掉（见 memory_telemetry::record_throttled）。
     if !memory_enabled() {
+        crate::memory_telemetry::record_throttled(
+            crate::memory_telemetry::op::EMBEDDING,
+            crate::memory_telemetry::Status::Skipped,
+            "disabled_by_config",
+        );
         return Ok(0);
     }
     let (Some(model), api_key) = current_embedding() else {
         // 未配置 embedding 模型：不发任何请求，pending 行留在队列里等用户配置。
-        // 这是「本地优先 + 无云可用」的正面设计，不是错误，所以不记 warn。
+        // 这是「本地优先 + 无云可用」的正面设计，不是错误，所以不记 warn；
+        // 但要记埋点：用户报「记忆一直是待向量化」时，这就是答案。
+        crate::memory_telemetry::record_throttled(
+            crate::memory_telemetry::op::EMBEDDING,
+            crate::memory_telemetry::Status::Skipped,
+            "no_model",
+        );
         return Ok(0);
     };
 
@@ -121,13 +135,27 @@ async fn tick(app: &AppHandle) -> Result<usize, String> {
             }
         }
         Ok(vecs) => {
-            // 返回条数与请求不符（某些提供商会静默丢条目）：整批按失败处理，绝不错位回写
+            // 返回条数与请求不符（某些提供商会静默丢条目）：整批按失败处理，绝不错位回写。
+            // 单独记一个原因：它说明**提供商行为异常**而不是网络不通，
+            // 处置是换模型/换提供商，与 embed_error 的「等它恢复」完全不同。
+            crate::memory_telemetry::record_throttled(
+                crate::memory_telemetry::op::EMBEDDING,
+                crate::memory_telemetry::Status::Failed,
+                "count_mismatch",
+            );
             let err = format!("返回条数不匹配：请求 {} 条，得到 {} 条", jobs.len(), vecs.len());
             if let Err(e) = fail_batch(app, &jobs, &err).await {
                 log::warn!("embedding 失败记账出错：{e}");
             }
         }
         Err(e) => {
+            // 网络/端点失败：与 count_mismatch 分开记，两者的处置方向不同
+            // （前者等模型服务恢复即可，后者要换提供商）
+            crate::memory_telemetry::record_throttled(
+                crate::memory_telemetry::op::EMBEDDING,
+                crate::memory_telemetry::Status::Degraded,
+                "embed_request_failed",
+            );
             if let Err(e2) = fail_batch(app, &jobs, &e).await {
                 log::warn!("embedding 失败记账出错：{e2}");
             }
@@ -182,8 +210,23 @@ async fn record_failures(app: &AppHandle, jobs: &[mem::EmbeddingJob], err: &str)
         let e = err.to_string();
         let _ = with_db(app, move |conn| {
             if attempts + 1 >= MAX_ATTEMPTS {
+                // dead 是**终态**：这条记忆永久标 failed、不再占队列，用户看到的
+                // 就是「一直是失败」。它稀缺（每条记忆最多一次）且信息量最大，
+                // 所以不节流、并且带上具体错误文本供排查。
+                crate::memory_telemetry::record(
+                    crate::memory_telemetry::op::EMBEDDING,
+                    crate::memory_telemetry::Status::Failed,
+                    Some("dead_after_max_attempts"),
+                );
                 mem::mark_job_dead(conn, &id, &mid, &e).map_err(|x| x.to_string())
             } else {
+                // failed 会随重试反复触发（attempts 1..MAX_ATTEMPTS），用节流：
+                // 我们要知道「正在失败」，不需要知道它失败了几轮——轮次在 job.attempts 里已经有了
+                crate::memory_telemetry::record_throttled(
+                    crate::memory_telemetry::op::EMBEDDING,
+                    crate::memory_telemetry::Status::Degraded,
+                    "retry_scheduled",
+                );
                 mem::mark_job_failed(conn, &id, &e).map_err(|x| x.to_string())
             }
         });
@@ -333,9 +376,21 @@ pub fn current_embedding() -> (Option<EmbeddingModelConfig>, Option<String>) {
     (Some(m), key)
 }
 
-/// 记忆功能总开关（工具与 worker 共用一个判断口径）。
+/// 记忆功能总开关（worker 用：关掉后向量化停摆）。
 pub fn memory_enabled() -> bool {
     config::load().memory_enabled
+}
+
+/// 记忆**写入**子开关（`save_memory` 工具用）：关闭后 AI 无法存新记忆，但读取不受影响。
+pub fn memory_learn_enabled() -> bool {
+    let c = config::load();
+    c.memory_enabled && c.memory_learn_enabled
+}
+
+/// 记忆**读取**子开关（`recall_memory` 工具用）：关闭后 AI 无法检索历史记忆，但写入不受影响。
+pub fn memory_read_enabled() -> bool {
+    let c = config::load();
+    c.memory_enabled && c.memory_read_enabled
 }
 
 fn truncate(s: &str, max: usize) -> String {

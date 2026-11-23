@@ -7,6 +7,7 @@ pub mod note_folder;
 pub mod memory;
 pub mod note_link;
 pub mod relevance;
+pub mod report;
 pub mod resource;
 pub mod snippet;
 pub mod sticky;

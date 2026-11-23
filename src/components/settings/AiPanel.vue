@@ -211,6 +211,35 @@ async function onToggleMemory() {
   showToast(next ? '已开启 AI 记忆' : '已关闭 AI 记忆（已有记忆保留，不再读写）')
 }
 
+// ---- 隐私分层子开关（M1）----
+// 与总开关是 AND 关系：总开关关时这两个无论真假都无效，所以 UI 上只在总开关开时显示。
+// 后端 memory_learn_enabled() / memory_read_enabled() 已经做了 AND 判断，
+// 前端这里只反映配置本身的值（不重复 AND），否则用户会看到「关了子开关但 AI 还能读」的错觉。
+const memoryLearnEnabled = computed(() => store.state.config.memory_learn_enabled !== false)
+const memoryReadEnabled = computed(() => store.state.config.memory_read_enabled !== false)
+const memoryRetentionDays = computed(() => store.state.config.memory_retention_days ?? 90)
+
+async function onToggleMemoryLearn() {
+  const next = !memoryLearnEnabled.value
+  await store.setMemoryLearnEnabled(next)
+  showToast(next ? '已允许 AI 学习新记忆' : '已禁止 AI 存新记忆（仍可检索历史）')
+}
+
+async function onToggleMemoryRead() {
+  const next = !memoryReadEnabled.value
+  await store.setMemoryReadEnabled(next)
+  showToast(next ? '已允许 AI 检索历史记忆' : '已禁止 AI 翻历史记忆（仍可存新的）')
+}
+
+async function onRetentionDaysChange(e: Event) {
+  const raw = Number((e.target as HTMLInputElement).value)
+  // 脏输入（负数 / NaN / 超大）夹到合法区间，而不是直接拒：
+  // 用户手滑输错时，把它修正到边界值比弹个错误更不打断操作
+  const days = Number.isFinite(raw) ? Math.min(3650, Math.max(0, Math.floor(raw))) : 90
+  await store.setMemoryRetentionDays(days)
+  showToast(days === 0 ? '情景记忆将永久保留（不自动清理）' : `情景记忆保留 ${days} 天`)
+}
+
 const embModel = ref<EmbeddingModelConfig | null>(null)
 const embBusy = ref(false)
 // 表单态：与后端字段一一对应；api_key 空串 = 不改动已存的 Key（后端同口径）
@@ -524,6 +553,60 @@ onBeforeUnmount(() => {
         <span class="toggle-knob"></span>
       </button>
     </div>
+
+    <!-- 隐私分层子开关（M1）：只在总开关开启时有意义（AND 关系）。
+         Oracle 的 isMemoryLearningAllowed() 与 canReadMemory() 逻辑完全相同（没有做这个分层），
+         这里是底座的改进：把「学」与「读」拆成独立开关，用户能分别控制。
+         典型场景：「让 AI 记住工作上下文，但不希望它把私人对话也存下来」= 关写入、留读取。 -->
+    <template v-if="memoryEnabled">
+      <div class="setting-row">
+        <div class="setting-info">
+          <span class="setting-name">允许 AI 学习新记忆</span>
+          <span class="setting-desc">关闭后 AI 不能在对话中存新记忆（save_memory 不下发），但仍能检索已有历史记忆。已写入的数据不受影响。</span>
+        </div>
+        <button
+          class="toggle"
+          role="switch"
+          type="button"
+          :aria-checked="memoryLearnEnabled"
+          :class="{ on: memoryLearnEnabled }"
+          @click="onToggleMemoryLearn"
+        >
+          <span class="toggle-knob"></span>
+        </button>
+      </div>
+      <div class="setting-row">
+        <div class="setting-info">
+          <span class="setting-name">允许 AI 检索历史记忆</span>
+          <span class="setting-desc">关闭后 AI 不能翻出以前的结论（recall_memory 不下发），但仍能存新记忆。适合「只想在当前会话积累、不希望旧记忆干扰当下判断」。</span>
+        </div>
+        <button
+          class="toggle"
+          role="switch"
+          type="button"
+          :aria-checked="memoryReadEnabled"
+          :class="{ on: memoryReadEnabled }"
+          @click="onToggleMemoryRead"
+        >
+          <span class="toggle-knob"></span>
+        </button>
+      </div>
+      <div class="setting-row">
+        <div class="setting-info">
+          <span class="setting-name">情景记忆保留天数</span>
+          <span class="setting-desc">超过天数的会话要点会被自动清理（只清未设显式过期时间的；0 = 永久保留）。留着太多只会让召回候选池变大、相关性下降。</span>
+        </div>
+        <input
+          class="num-input"
+          type="number"
+          :value="memoryRetentionDays"
+          min="0"
+          max="3650"
+          step="1"
+          @change="onRetentionDaysChange"
+        />
+      </div>
+    </template>
 
     <div class="setting-row">
       <div class="setting-info">

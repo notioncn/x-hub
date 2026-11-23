@@ -741,7 +741,120 @@ fn migrate(conn: &Connection) -> Result<()> {
 
     migrate_sync(conn)?;
     migrate_memory(conn)?;
+    migrate_report(conn)?;
 
+    Ok(())
+}
+
+/// AI 报告数据层（M2-A，源自 ClawclAI 的 report 七表，按 Tauri 底座改造）。
+///
+/// 三处与 Oracle 的刻意差异，理由见 M2-报告层方案 §1 与 §3：
+///
+/// 1. **`template` 不加 CHECK**。Oracle `schema.sql` 那行
+///    `template TEXT NOT NULL,  -- weekly|review|competitor|proposal` 是**过时注释**——
+///    真相源 `report-repository.ts::TEMPLATE_DEFINITIONS` 实际有 15 个模板，
+///    且对未知 key 回退到 `custom` 而不是报错。照抄注释写 CHECK 会把 11 个合法模板全部拒掉。
+///    教训：schema 的行内注释不是真相源，代码里的定义表才是。
+/// 2. **不发明 `style` 列**。Oracle 的文风与篇幅在 `config` JSON 里
+///    （`{ template, tone: 'professional', length: 'medium' }`）；
+///    `ReportStyle` 是 AI 服务层的入参类型、不是持久化字段。加一列等于造出第二个真相源。
+/// 3. **`report_citation.section_id` 用 0 表示「报告级」而不是 NULL**。
+///    Oracle 的 `report_citation` 主键是 `(report_id, section_id, citation_id, position)`
+///    而 `section_id` 可空——SQLite 里 NULL 互不相等，同一引文同一位置可以无限重复插入，
+///    主键约束在这条路径上完全失效。0 是确定值，去重才真正生效。
+///    （Oracle 另外还有一张 `section_citation` 是它的非空特例，两张表语义重叠、
+///    多一处可能不同步的地方，这里合并成一张。）
+///
+/// id 口径：`report` / `report_section` 用底座惯例的 `INTEGER PRIMARY KEY`，
+/// 同时各带一列 `uid TEXT NOT NULL UNIQUE`（ULID）专供 citation 引用——
+/// 内部 rowid 会随表重建漂移，引文不能指向它。记忆四层本来就是 TEXT 主键，可直接被引用。
+///
+/// `report_asset`（图表/配图）本轮不建：它要与截图、录屏的产物文件打通，依赖 recorder.rs
+/// 的落盘约定，与数据层分开做更稳。不建半张表留空壳。
+fn migrate_report(conn: &Connection) -> Result<()> {
+    conn.execute_batch(
+        "
+        CREATE TABLE IF NOT EXISTS report (
+            id         INTEGER PRIMARY KEY,
+            uid        TEXT NOT NULL UNIQUE,
+            title      TEXT NOT NULL,
+            template   TEXT NOT NULL,
+            status     TEXT NOT NULL DEFAULT 'drafting'
+                           CHECK(status IN ('drafting','reviewing','done')),
+            -- 文风与篇幅在 config 里（对齐 Oracle：tone / length 不是独立列）
+            config     TEXT NOT NULL DEFAULT '{}',
+            materials  TEXT NOT NULL DEFAULT '{}',
+            created_at TEXT NOT NULL,
+            updated_at TEXT NOT NULL
+        );
+        CREATE INDEX IF NOT EXISTS idx_report_status   ON report(status, updated_at DESC);
+        CREATE INDEX IF NOT EXISTS idx_report_template ON report(template);
+
+        CREATE TABLE IF NOT EXISTS report_section (
+            id            INTEGER PRIMARY KEY,
+            uid           TEXT NOT NULL UNIQUE,
+            report_id     INTEGER NOT NULL REFERENCES report(id) ON DELETE CASCADE,
+            -- 删父章节不连带删子章节内容（子章节升为顶级，内容保住）
+            parent_id     INTEGER REFERENCES report_section(id) ON DELETE SET NULL,
+            title         TEXT NOT NULL,
+            outline       TEXT NOT NULL DEFAULT '',
+            content       TEXT NOT NULL DEFAULT '',
+            order_index   INTEGER NOT NULL DEFAULT 0,
+            -- AI 标记的「还缺哪些材料」（JSON 数组）。报告功能里最有产品价值的一列：
+            -- 它让 AI 明确说出「这段证据不足」，而不是把幻觉伪装成结论。
+            -- 默认 '[]' 而不是 NULL：读取端不用处处判空（Oracle 用 NULL + 序列化函数处理，
+            -- 每次读都要 safeJsonParse 兜底）。
+            evidence_gaps TEXT NOT NULL DEFAULT '[]',
+            created_at    TEXT NOT NULL,
+            updated_at    TEXT NOT NULL
+        );
+        CREATE INDEX IF NOT EXISTS idx_section_report ON report_section(report_id, order_index);
+        CREATE INDEX IF NOT EXISTS idx_section_parent ON report_section(parent_id);
+
+        -- 来源登记：一条 citation 说明「某个结论是从哪里来的」。
+        -- source_id 是 TEXT：可能装 URL、文件路径、report.uid、记忆主键——不是内部 rowid。
+        CREATE TABLE IF NOT EXISTS citation (
+            id          INTEGER PRIMARY KEY,
+            uid         TEXT NOT NULL UNIQUE,
+            source_type TEXT NOT NULL CHECK(source_type IN
+                ('note','todo','memory','capture','report','local_file_chunk',
+                 'external_rag_chunk','external_kg_node','web','ai_generated','manual','platform_answer')),
+            source_id   TEXT NOT NULL,
+            -- 定位信息：页码 / 行号 / URL 片段 / 章节 uid，供用户回溯原文
+            locator     TEXT NOT NULL DEFAULT '',
+            snippet     TEXT NOT NULL DEFAULT '',
+            confidence  REAL,
+            captured_at TEXT NOT NULL
+        );
+        CREATE INDEX IF NOT EXISTS idx_citation_source ON citation(source_type, source_id);
+
+        -- 报告/章节 ↔ 来源 关联。section_id = 0 表示报告级引文（不属于某一章），
+        -- 用 0 而非 NULL 的理由见函数顶部注释第 3 点。
+        CREATE TABLE IF NOT EXISTS report_citation (
+            report_id   INTEGER NOT NULL REFERENCES report(id) ON DELETE CASCADE,
+            section_id  INTEGER NOT NULL DEFAULT 0,
+            citation_id INTEGER NOT NULL REFERENCES citation(id) ON DELETE CASCADE,
+            position    INTEGER NOT NULL DEFAULT 0,
+            PRIMARY KEY (report_id, section_id, citation_id, position)
+        );
+        CREATE INDEX IF NOT EXISTS idx_rc_citation ON report_citation(citation_id);
+        CREATE INDEX IF NOT EXISTS idx_rc_section  ON report_citation(report_id, section_id);
+
+        -- 版本快照。UNIQUE(report_id, version_no) 防并发下版本号撞车
+        -- （Oracle 靠「先查 MAX 再 +1」两步裸写，并发时两个请求会算出同一个号）。
+        CREATE TABLE IF NOT EXISTS report_version (
+            id         INTEGER PRIMARY KEY,
+            report_id  INTEGER NOT NULL REFERENCES report(id) ON DELETE CASCADE,
+            version_no INTEGER NOT NULL,
+            -- 整个报告的 JSON 快照：title / status / config / materials / sections
+            content    TEXT NOT NULL,
+            description TEXT NOT NULL DEFAULT '',
+            created_at TEXT NOT NULL,
+            UNIQUE (report_id, version_no)
+        );
+        CREATE INDEX IF NOT EXISTS idx_version_report ON report_version(report_id, version_no DESC);
+        ",
+    )?;
     Ok(())
 }
 

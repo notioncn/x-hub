@@ -179,10 +179,57 @@ pub struct AppConfig {
     /// 联网只发生在配了远程 embedding 模型且 `online_enabled` 开启时。
     #[serde(default = "default_true")]
     pub memory_enabled: bool,
+    /// 记忆**写入**子开关（M1 隐私分层，默认开启）：关闭后 `save_memory` 工具不下发，
+    /// AI 无法在对话中存新记忆；但 `recall_memory` 仍可用（读已有记忆不受影响）。
+    ///
+    /// 与总开关 `memory_enabled` 的关系：总开关关 = 读写全停；
+    /// 总开关开 + 本开关关 = 只读不写。这样用户可以「让 AI 记住工作上下文，
+    /// 但不希望它把私人对话里的内容也存下来」——这是真实的控制权需求。
+    ///
+    /// Oracle 的 `isMemoryLearningAllowed()` 与 `canReadMemory()` 逻辑完全相同
+    /// （都只看 mode/minimal 与 user_model_tracking），**没有做这个分层**。
+    /// 这里是底座的改进：把「学」与「读」拆成独立开关，用户能分别控制。
+    #[serde(default = "default_true")]
+    pub memory_learn_enabled: bool,
+    /// 记忆**读取**子开关（M1 隐私分层，默认开启）：关闭后 `recall_memory` 工具不下发，
+    /// AI 无法在对话中检索历史记忆；但 `save_memory` 仍可用（写不受影响）。
+    ///
+    /// 典型场景：用户想让 AI 在当前会话里积累笔记（working/semantic），
+    /// 但不希望它翻出以前的旧结论干扰当下判断——关掉读取、留着写入就行。
+    #[serde(default = "default_true")]
+    pub memory_read_enabled: bool,
+    /// 情景记忆的保留天数（M1 隐私分层，默认 90 天，对齐 Oracle `dataRetentionDays`）。
+    ///
+    /// 超过天数的**未设 expires_at 的**情景记忆会被自动淘汰（`prune_expired_episodic`）。
+    /// 设了显式 `expires_at` 的不受此约束（用户或 AI 明确指定了过期时间，以那个为准）。
+    /// 0 = 永不自动淘汰（永久保留，直到用户手动删）。
+    ///
+    /// 为什么要这个：情景记忆是「过往会话要点」，时间一长大多已失去参考价值；
+    /// 留着只会让召回候选池变大、相关性下降。自动淘汰比让用户逐条删现实得多。
+    #[serde(default = "default_memory_retention_days")]
+    pub memory_retention_days: i64,
     /// embedding 模型配置（M1）；`None` = 未配置，语义记忆只走 importance/recency 回落，
     /// 不发起任何网络请求。只经 `save_embedding_model` 变更（见 BACKEND_MANAGED_FIELDS）。
     #[serde(default)]
     pub embedding_model: Option<crate::models::EmbeddingModelConfig>,
+    /// AI 报告质量参数（M2-B）。Oracle 用 `process.env.STUDIO_*` 配这些——那是 Electron
+    /// 桌面应用的习惯，用户根本改不到；底座放进 AppConfig，设置页可调、落盘可迁移。
+    /// 全部 `#[serde(default)]` 走各自的默认函数，旧 app.json 缺字段时自动补。
+    #[serde(default = "default_report_min_section_chars")]
+    pub report_min_section_chars: i64,
+    #[serde(default = "default_report_target_section_chars")]
+    pub report_target_section_chars: i64,
+    #[serde(default = "default_report_max_section_chars")]
+    pub report_max_section_chars: i64,
+    /// 单章节最多引用多少条材料（防 prompt 超长）
+    #[serde(default = "default_report_max_materials")]
+    pub report_max_materials: i64,
+    /// 每条材料喂给模型的正文上限（字符）
+    #[serde(default = "default_report_material_summary_len")]
+    pub report_material_summary_len: i64,
+    /// 质量不达标时最多自动修订几轮（Oracle 默认 1；0 = 不自动修订）
+    #[serde(default = "default_report_max_revision_rounds")]
+    pub report_max_revision_rounds: i64,
     /// AI 对话右侧面板宽度（320–640px，持久化用户拖拽结果）
     pub chat_panel_width: f64,
     /// AI 对话右侧面板是否展开
@@ -479,6 +526,34 @@ fn default_notice_duration_ms() -> i64 {
     5000
 }
 
+// ---- AI 报告质量参数默认值（M2-B；数值一律对齐 Oracle 的 STUDIO_* 环境变量默认）----
+
+/// 章节正文下限：低于此值 lengthScore 按比例扣分（Oracle STUDIO_MIN_SECTION_CHARS）
+fn default_report_min_section_chars() -> i64 {
+    1200
+}
+/// 章节正文目标字数（写进 prompt 要求模型）
+fn default_report_target_section_chars() -> i64 {
+    3000
+}
+/// 章节正文上限：超出后 lengthScore 最低压到 0.2（Oracle STUDIO_MAX_SECTION_CHARS）
+fn default_report_max_section_chars() -> i64 {
+    9000
+}
+/// 单章节最多引用几条材料（Oracle STUDIO_MAX_MATERIALS_PER_SECTION）。
+/// 默认 5 是刻意的保守值：材料越多 prompt 越长，容易把模型的注意力稀释成泛泛而谈
+fn default_report_max_materials() -> i64 {
+    5
+}
+/// 每条材料喂给模型的正文上限（Oracle STUDIO_MATERIAL_SUMMARY_LENGTH）
+fn default_report_material_summary_len() -> i64 {
+    800
+}
+/// 质量不达标时最多自动修订几轮（Oracle STUDIO_MAX_REVISION_ROUNDS）
+fn default_report_max_revision_rounds() -> i64 {
+    1
+}
+
 fn default_chat_panel_opacity() -> f64 {
     1.0
 }
@@ -501,6 +576,12 @@ fn default_chat_window_height() -> f64 {
 
 fn default_true() -> bool {
     true
+}
+
+/// 情景记忆默认保留 90 天（对齐 Oracle `dataRetentionDays`）：
+/// 超过这个长度的会话要点大多已失去参考价值，留着只会让召回候选池变大。
+fn default_memory_retention_days() -> i64 {
+    90
 }
 
 fn default_agent_permission_mode() -> String {
@@ -620,7 +701,16 @@ impl Default for AppConfig {
             quote_source: "online".to_string(),
             chat_models: default_chat_models(),
             memory_enabled: true,
+            memory_learn_enabled: true,
+            memory_read_enabled: true,
+            memory_retention_days: default_memory_retention_days(),
             embedding_model: None,
+            report_min_section_chars: default_report_min_section_chars(),
+            report_target_section_chars: default_report_target_section_chars(),
+            report_max_section_chars: default_report_max_section_chars(),
+            report_max_materials: default_report_max_materials(),
+            report_material_summary_len: default_report_material_summary_len(),
+            report_max_revision_rounds: default_report_max_revision_rounds(),
             chat_panel_width: 450.0,
             chat_panel_open: false,
             chat_panel_side: "right".to_string(),

@@ -28,7 +28,7 @@ import type { Countdown, ExtensionEntry, Note, RecorderResult, Resource, Todo } 
 import { playChime } from '../utils/chime'
 import { hasFloatingSurface } from '../utils/floatingSurface'
 import { isTargetMissingError } from '../utils/launchError'
-import { FileText, FolderOpen, LayoutDashboard, ListTodo, MessageSquare, MoreHorizontal, Puzzle, Settings, ChevronLeft, ChevronRight } from 'lucide-vue-next'
+import { FileText, FolderOpen, LayoutDashboard, ListTodo, MessageSquare, MoreHorizontal, Puzzle, Settings, Sparkles, ChevronLeft, ChevronRight } from 'lucide-vue-next'
 import type { Component } from 'vue'
 import { useTheme } from '../composables/useTheme'
 import { broadcastThemeToFrames } from '../composables/themeTokens'
@@ -51,6 +51,8 @@ const SpeednoteView = defineAsyncComponent(() => import('../components/Speednote
 const GlobalSearch = defineAsyncComponent(() => import('../components/GlobalSearch.vue'))
 // 待办视图：自带编辑弹层 / 确认弹窗 / 日期时间字段，体量大且非首屏，同样按需分包
 const TodoView = defineAsyncComponent(() => import('../components/TodoView.vue'))
+// AI 报告视图：列表 + 详情 + 材料选择 + 版本 + 流式生成，体量大且非首屏，按需分包
+const ReportView = defineAsyncComponent(() => import('../components/ReportView.vue'))
 // 设置页：加载期间用同骨架占位（**delay 0**：以前设 80ms 是为了避免骨架一闪而过，
 // 结果那 80ms 是纯空白 —— 用户感知到的「点设置先空白」有一半来自这里）
 // 另外启动后空闲时预热这个 chunk，点「设置」时直接命中模块缓存，几乎零等待。
@@ -127,6 +129,7 @@ const navigation = [
   { id: 'todos', label: '待办', icon: ListTodo },
   { id: 'notes', label: '速记', icon: FileText },
   { id: 'suda', label: '速达', icon: FolderOpen },
+  { id: 'reports', label: '报告', icon: Sparkles },
   { id: 'chat', label: 'AI 助手', icon: MessageSquare },
 ] as const
 
@@ -1534,6 +1537,11 @@ provide('showToast', showToast)
         <section v-else-if="activeView === 'suda'" class="view view-suda" tabindex="-1" aria-label="速达">
           <Suda />
         </section>
+
+        <!-- AI 报告：一级视图。报告是底座原生能力（7 表 / 16 命令 / 引文溯源 / 版本快照），
+             不是可选扩展——塞进插件 iframe 就拿不到宿主的笔记与待办当材料，
+             而「基于自己的工作数据写报告」正是这个功能的全部意义 -->
+        <ReportView v-else-if="activeView === 'reports'" />
 
         <!-- 速达网页内嵌面板（ADR 0011）：工具栏是 DOM，内容区是预创建子 webview 的空白位 -->
         <section

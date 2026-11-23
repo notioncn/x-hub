@@ -26,6 +26,9 @@ mod feedback;
 mod floating_ball;
 mod float_window;
 pub mod market;
+mod memory_consolidate;
+mod memory_evaluation;
+mod memory_telemetry;
 mod models;
 mod net;
 mod note_io;
@@ -37,6 +40,8 @@ mod process;
 mod proxy;
 mod publisher;
 mod recorder;
+mod report_ai;
+mod report_export;
 mod repo;
 mod runtime;
 mod search_window;
@@ -922,6 +927,29 @@ pub fn run() {
             // 它只空转 sleep，不发任何网络请求，所以启动它没有隐私与流量代价。
             embedding::spawn_worker(app.handle().clone());
 
+            // 情景记忆启动清理（M1 隐私分层）：按保留天数淘汰过期的会话要点。
+            // 延后 15s：与速记回收站清理同节奏，避开启动期 DB 锁争抢。
+            // 只清「未设 expires_at 且 created_at 超期」的行——显式指定了过期时间的由那个管。
+            {
+                let handle = app.handle().clone();
+                tauri::async_runtime::spawn(async move {
+                    tokio::time::sleep(std::time::Duration::from_secs(15)).await;
+                    let days = config::load().memory_retention_days;
+                    if days <= 0 {
+                        return; // 0 = 永久保留，不自动淘汰
+                    }
+                    let state = handle.state::<DbState>();
+                    let Ok(conn) = state.0.lock() else {
+                        return;
+                    };
+                    match crate::repo::memory::prune_expired_episodic(&conn, days) {
+                        Ok(n) if n > 0 => log::info!("情景记忆启动清理: {n} 条（保留 {days} 天）"),
+                        Ok(_) => {}
+                        Err(e) => log::warn!("情景记忆启动清理失败: {e}"),
+                    }
+                });
+            }
+
             // 速记改造启动维护（幂等、轻量）：按保留天数清回收站 + 存量笔记补建双链索引。
             // 延后 15s：避开启动期 DB 锁争抢（与图标清扫同节奏）。
             {
@@ -1557,6 +1585,27 @@ pub fn run() {
             commands::list_memories,
             commands::delete_memory,
             commands::clear_memories,
+            commands::consolidate_memory_session,
+            commands::check_memory_integrity,
+            commands::evaluate_memory_retrieval,
+            commands::get_memory_telemetry,
+            // AI 报告（M2-A 数据层）
+            commands::create_report,
+            commands::get_report,
+            commands::list_reports,
+            commands::report_stats,
+            commands::update_report,
+            commands::delete_report,
+            commands::add_report_section,
+            commands::update_report_section,
+            commands::delete_report_section,
+            commands::reorder_report_sections,
+            commands::create_report_version,
+            commands::list_report_versions,
+            commands::restore_report_version,
+            commands::delete_report_version,
+            commands::generate_report_section,
+            commands::export_report,
             commands::fetch_chat_provider_models,
             commands::get_chat_api_key,
             commands::set_chat_panel,

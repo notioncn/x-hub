@@ -311,6 +311,15 @@ export interface AppConfig {
    *  后台向量化停摆。已写入的记忆数据原样保留（关的是功能，不销毁用户资产）。
    *  记忆本身不依赖网络：无向量时按重要度/新近回落；联网只发生在配了远程 embedding 模型时 */
   memory_enabled: boolean
+  /** 记忆写入子开关（M1 隐私分层，默认开）：关 = AI 不能存新记忆，但能读历史的。
+   *  与总开关是 AND 关系——总开关关时这个无论真假都无效。 */
+  memory_learn_enabled: boolean
+  /** 记忆读取子开关（M1 隐私分层，默认开）：关 = AI 不能检索历史记忆，但能存新的。
+   *  与总开关是 AND 关系。 */
+  memory_read_enabled: boolean
+  /** 情景记忆保留天数（默认 90，对齐 Oracle dataRetentionDays）。
+   *  0 = 永久保留不自动淘汰。只影响**未设 expires_at** 的行。 */
+  memory_retention_days: number
   /** 云同步「自动同步」开关（默认关）：开 = outbox 非空 / 定时 / 聚焦自动同步；关 = 只手动「立即同步」 */
   sync_auto_enabled: boolean
   /** AI 助手默认权限档：readonly（仅可查看）/ ask（每次都问，默认）/ full（完全权限）。
@@ -1286,6 +1295,287 @@ export interface MemoryClearCounts {
 /** 记忆类型：与后端 delete_memory 的 kind 分派一一对应 */
 export type MemoryKind = 'working' | 'episodic' | 'semantic' | 'profile'
 
+// ---- 记忆检索质量评估与埋点（M1 收尾）----
+
+/**
+ * 目标记忆未被召回的根因（后端 TargetIssue，camelCase 序列化）。
+ *
+ * 前端要按「调阈值有没有用」把它分成两组，所以这里同时给出机器码与提示文案：
+ * 机器码用于分组与统计，文案直接展示给用户 —— 用户看不懂 NotEmbedded 意味着什么，
+ * 但看得懂「这条还没向量化，调阈值没用」。
+ */
+export type MemoryTargetIssue =
+  | 'notFound'
+  | 'notEmbedded'
+  | 'spaceMismatch'
+  | 'incompleteVector'
+  | 'unusableVector'
+  | 'noEmbeddingModel'
+  | 'belowThreshold'
+  | 'rankedOut'
+  | 'poolLimited'
+  | 'expired'
+  | 'lowRelevance'
+  | 'wrongSession'
+  | 'workingLowRelevance'
+  | 'profileNotSearchable'
+
+/**
+ * 「调阈值也修不好」的根因集合。
+ *
+ * 必须与后端 `TargetIssue::is_threshold_ineffective` 保持一致（后端有单测守着全集）。
+ * 前端用它决定要不要提示用户去改阈值：目标压根没进打分环节时，
+ * 让用户调 `MIN_SEMANTIC_SCORE` 是纯误导 —— 这是本次评估最有价值的分流。
+ */
+export const THRESHOLD_INEFFECTIVE_ISSUES: readonly MemoryTargetIssue[] = [
+  'notFound',
+  'notEmbedded',
+  'spaceMismatch',
+  'incompleteVector',
+  'unusableVector',
+  'noEmbeddingModel',
+  'profileNotSearchable',
+  'wrongSession',
+]
+
+/** 目标记忆所在的层（后端 TargetLayer，lowercase 序列化） */
+export type MemoryTargetLayer = 'semantic' | 'episodic' | 'working' | 'profile'
+
+/** 一条记忆的自检结论 */
+export interface IntegrityDefect {
+  id: string
+  content: string
+  issue: MemoryTargetIssue
+  /** 记录里的维度 */
+  recordedDim: number | null
+  /** 向量字节实际解码出的维度（解码失败为 null） */
+  actualDim: number | null
+}
+
+/** 零标注完整性自检报告 */
+export interface IntegrityReport {
+  readyTotal: number
+  checked: number
+  /** 是否因超过自检上限而只做了抽样 */
+  sampled: boolean
+  defectCount: number
+  defects: IntegrityDefect[]
+  /** 缺陷按类型聚合：类型 → 条数 */
+  byIssue: Record<string, number>
+  currentModel: string | null
+  currentDim: number | null
+  /** 是否配置了 embedding 模型。未配置时只验内容可用性、不验空间匹配 */
+  modelConfigured: boolean
+  note: string
+}
+
+/** 单条查询的评估结果 */
+export interface QueryEvaluationItem {
+  query: string
+  /** false = 输入不合法被跳过 */
+  evaluated: boolean
+  topK: number
+  /** 语义层是否真的用了向量 */
+  vectorUsed: boolean
+  returned: number
+  /** 达到相关判据（>= 0.65）的条数。只有语义层有可比的分数量纲 */
+  relevantReturned: number
+  targetReturned: boolean
+  /** 目标名次（1 起），未出现为 0 */
+  targetRank: number
+  targetScore: number
+  targetLayer: MemoryTargetLayer | null
+  targetIssue: MemoryTargetIssue | null
+  precisionAtK: number
+  recallAtK: number
+  mrr: number
+  falsePositiveCount: number
+  /** 语义结果里处于灰区（过入库线 0.3、未达相关线 0.65）的条数 */
+  borderlineCount: number
+  poolLimited: boolean
+  note: string
+}
+
+/** 全批汇总 */
+export interface EvaluationSummaryView {
+  queriesTotal: number
+  queriesEvaluated: number
+  queriesSkipped: number
+  meanPrecision: number
+  meanRecall: number
+  meanMrr: number
+  /** 零结果查询数 */
+  emptyResultCount: number
+  /**
+   * 目标未达标、且根因属于「调阈值无效」的查询数。
+   * **汇总里最该看的数**：它大于 0 就说明问题不在阈值上，别去改阈值。
+   */
+  thresholdIneffectiveCount: number
+  borderlineTotal: number
+  /** 根因分布：issue 名 → 次数 */
+  issues: Record<string, number>
+}
+
+/** 一次带标注评估的完整结果 */
+export interface EvaluationReportView {
+  results: QueryEvaluationItem[]
+  summary: EvaluationSummaryView
+}
+
+/** 一条埋点记录 */
+export interface TelemetryRecord {
+  at: string
+  operation: string
+  status: 'success' | 'failed' | 'skipped' | 'degraded'
+  reason: string | null
+}
+
+/** 按 operation 聚合的埋点视图 */
+export interface TelemetryAggregate {
+  operation: string
+  total: number
+  success: number
+  failed: number
+  skipped: number
+  degraded: number
+  /** 原因 → 次数 */
+  reasons: Record<string, number>
+  lastAt: string | null
+}
+
+/** 会话固化的返回（后端 consolidate_memory_session） */
+export interface ConsolidationResult {
+  /** null = 真的固化了；否则是跳过原因 */
+  skipped: string | null
+  /** 跳过原因的人类可读说明（模型不可用时给出） */
+  reason?: string
+  episodicCreated: boolean
+  semanticStored: number
+  workingCleared: number
+  /** true = working 原样保留（模型失败/已在跑），用户上下文没被吃掉，可重试 */
+  workingRetained: boolean
+  /** 固化成功时的摘要与要点，供界面直接展示「AI 从这段会话里学到了什么」 */
+  summary?: string
+  keyFacts?: string[]
+  topics?: string[]
+}
+
+// ---------------------------------------------------------------------------
+// AI 报告（M2）
+// ---------------------------------------------------------------------------
+
+/** 报告主体。config / materials 是后端 JSON 列的解析结果（形态由上游决定，这里不猜字段）。 */
+export interface Report {
+  id: number
+  uid: string
+  title: string
+  /** 模板 key（15 个之一；未登记的按 custom 回退章节） */
+  template: string
+  status: string // drafting | reviewing | done
+  /** 文风与篇幅在这里（tone / length），不是独立列 */
+  config: Record<string, unknown>
+  /** 材料清单：captures / chunks / notes / memories 等分组数组 */
+  materials: Record<string, unknown>
+  createdAt: string
+  updatedAt: string
+}
+
+/** 章节（树形：parentId 自引用，删父章节时子章节升为顶级而不连带删除）。 */
+export interface ReportSection {
+  id: number
+  uid: string
+  reportId: number
+  parentId: number | null
+  title: string
+  outline: string
+  content: string
+  orderIndex: number
+  /** AI 声明的「这段还缺哪些材料」；数组，元素可为字符串或 {description,priority,...} */
+  evidenceGaps: unknown[]
+  createdAt: string
+  updatedAt: string
+}
+
+/**
+ * 一条引文（后端已把「位置」与「来源」扁平成一个对象）。
+ *
+ * 后端 repo 层内部是 (Section0, Citation) 元组，但元组经 JSON 序列化成二元数组，
+ * 跨 IPC 边界统一转成对象——按名取字段，不靠下标顺序。
+ * sourceTitle / sourceUrl 由后端补齐（省得前端为每条引文再发一次来源查询）。
+ */
+export interface ReportCitation {
+  /** 所属章节 id；0 = 报告级引文（不属于某一章） */
+  sectionId: number
+  /** 在该章节内的位置（1 基，对应正文里的 [M{n}]） */
+  position: number
+  id: number
+  uid: string
+  sourceType: string
+  sourceId: string
+  locator: string
+  snippet: string
+  /** 核验置信度：snippet 真在材料里 = 0.9，对不上 = 0.3（可疑、需人工复核） */
+  confidence: number | null
+  capturedAt: string
+  sourceTitle: string
+  sourceUrl: string | null
+}
+
+export interface ReportDetail {
+  report: Report
+  templateName: string
+  sections: ReportSection[]
+  citations: ReportCitation[]
+}
+
+export interface ReportStats {
+  drafting: number
+  reviewing: number
+  done: number
+  total: number
+}
+
+export interface ReportVersion {
+  id: number
+  reportId: number
+  versionNo: number
+  description: string
+  createdAt: string
+}
+
+/** 章节生成的返回体（后端 report_ai::citations_for_store + ObjectiveQuality 的形状） */
+export interface SectionQuality {
+  score: number
+  passed: boolean
+  issues: string[]
+  charCount: number
+}
+
+export interface GeneratedCitation {
+  materialIndex: number
+  snippet: string
+  location: string
+  confidence: number
+  /** snippet 是否真的在材料里找到（false = 模型可能编造了出处） */
+  verified: boolean
+}
+
+export interface GenerateSectionResult {
+  content: string
+  citations: GeneratedCitation[]
+  evidenceGaps: unknown[]
+  /** false = 模型没按标签格式输出，走了降级路径：正文保住但引文为空 */
+  structured: boolean
+  quality: SectionQuality
+  model: string
+}
+
+/** 报告操作类型（后端 7 种；非法值回退 generate，不报错） */
+export type ReportOperation =
+  | 'generate' | 'rewrite' | 'expand' | 'compress' | 'polish' | 'formal' | 'casual'
+/** 文风（后端 4 种；非法值回退 business） */
+export type ReportStyle = 'business' | 'academic' | 'simple' | 'detailed'
+
 /** 平台免费额度在界面上的单一入口名（与后端 `chat.rs::PLATFORM_ENTRY_NAME` 是同一个值，改动需两端同步） */
 export const PLATFORM_ENTRY_NAME = 'x-hub 平台'
 
@@ -1923,6 +2213,135 @@ export const tauriApi = {
     invoke<boolean>('delete_memory', { kind, id }),
   /** 清空四层 + 待向量化队列（单事务），返回各层实删条数 */
   clearMemories: () => invoke<MemoryClearCounts>('clear_memories'),
+  /**
+   * 固化一次会话：working（临时上下文）经模型总结成 episodic 摘要 + 高价值 semantic，然后清 working。
+   *
+   * 返回的 skipped 字段区分四种情况：null=真固化了 / 'no_working'=没东西可固化 /
+   * 'already_running'=同会话已有固化在跑 / 'summary_unavailable'=模型不可用。
+   * 后三种 workingRetained 为 true 时**用户数据没被吃掉**，稍后可重试。
+   */
+  consolidateMemorySession: (sessionId: string) =>
+    invoke<ConsolidationResult>('consolidate_memory_session', { sessionId }),
+
+  /**
+   * 语义层完整性自检（**零标注**，不需要用户提供期望召回的标注）。
+   *
+   * 把每条已向量化的记忆自己的向量拿出来检索它自己，暴露「字段看着健康、
+   * 实际永远召不回」的行：向量损坏 / 含 NaN / 维度与记录不符 / 换模型后空间不匹配。
+   * 纯只读、零网络，代价是每条一次余弦（后端有 2000 条上限，超出只抽样）。
+   */
+  checkMemoryIntegrity: () => invoke<IntegrityReport>('check_memory_integrity'),
+  /**
+   * 带标注的检索质量评估：precision / recall / MRR + 根因分类。
+   *
+   * 每条查询都要先向量化（一次网络调用），所以 50 条上限不是防滥用、
+   * 而是防把工作台卡死。未配置 embedding 模型时仍会跑，但只评 n-gram 两层，
+   * 每条结果带 noEmbeddingModel 根因。
+   */
+  evaluateMemoryRetrieval: (queries: Array<{ query: string; expectedId: string; topK?: number; sessionId?: string }>) =>
+    invoke<EvaluationReportView>('evaluate_memory_retrieval', { queries }),
+  /**
+   * 埋点聚合：按 operation 给出降级/失败/跳过计数与原因分布。
+   *
+   * 数据是**进程内内存缓冲**（上限 200 条、重启即清），定位是「刚才那次召不回为什么」，
+   * 不是历史审计。周期性事件有 300 秒节流，所以 reasons 的计数反映
+   * 「发生过多少种问题」而不是「轮询了多少次」。
+   */
+  getMemoryTelemetry: (limit?: number) =>
+    invoke<{ aggregates: TelemetryAggregate[]; recent: TelemetryRecord[] }>('get_memory_telemetry', {
+      limit: limit ?? null,
+    }),
+
+  // ---- AI 报告（M2）----
+  createReport: (title: string, template: string, config?: unknown, materials?: unknown) =>
+    invoke<number>('create_report', { title, template, config: config ?? null, materials: materials ?? null }),
+  getReport: (id: number) => invoke<ReportDetail | null>('get_report', { id }),
+  /** 不带筛选条件时 statuses/template 传 null（后端按空处理，列全部） */
+  listReports: (statuses?: string[], template?: string, limit?: number, offset?: number) =>
+    invoke<Report[]>('list_reports', {
+      statuses: statuses && statuses.length ? statuses : null,
+      template: template ?? null,
+      limit: limit ?? null,
+      offset: offset ?? null,
+    }),
+  reportStats: () => invoke<ReportStats>('report_stats'),
+  updateReport: (
+    id: number,
+    patch: { title?: string; status?: string; config?: unknown; materials?: unknown },
+  ) =>
+    invoke<boolean>('update_report', {
+      id,
+      title: patch.title ?? null,
+      status: patch.status ?? null,
+      config: patch.config ?? null,
+      materials: patch.materials ?? null,
+    }),
+  deleteReport: (id: number) => invoke<boolean>('delete_report', { id }),
+  addReportSection: (
+    reportId: number,
+    title: string,
+    opts?: { parentId?: number; outline?: string; content?: string; orderIndex?: number; evidenceGaps?: unknown },
+  ) =>
+    invoke<number>('add_report_section', {
+      reportId,
+      parentId: opts?.parentId ?? null,
+      title,
+      outline: opts?.outline ?? null,
+      content: opts?.content ?? null,
+      orderIndex: opts?.orderIndex ?? null,
+      evidenceGaps: opts?.evidenceGaps ?? null,
+    }),
+  updateReportSection: (
+    reportId: number,
+    sectionId: number,
+    patch: { title?: string; outline?: string; content?: string; orderIndex?: number; evidenceGaps?: unknown },
+  ) =>
+    invoke<boolean>('update_report_section', {
+      reportId,
+      sectionId,
+      title: patch.title ?? null,
+      outline: patch.outline ?? null,
+      content: patch.content ?? null,
+      orderIndex: patch.orderIndex ?? null,
+      evidenceGaps: patch.evidenceGaps ?? null,
+    }),
+  deleteReportSection: (reportId: number, sectionId: number) =>
+    invoke<boolean>('delete_report_section', { reportId, sectionId }),
+  /** 拖拽排序整批落库（同事务） */
+  reorderReportSections: (reportId: number, orderedIds: number[]) =>
+    invoke<void>('reorder_report_sections', { reportId, orderedIds }),
+  /**
+   * AI 生成/改写单章节：正文经 onEvent 流式推送，返回值是完整结果（含引文核验与质量分）。
+   * 与 aiTransformNote 同一口径——本地模型慢，必须流式才有反馈。
+   */
+  generateReportSection: (
+    reportId: number,
+    sectionId: number,
+    onEvent: (e: ChatStreamEvent) => void,
+    opts?: { operation?: ReportOperation; style?: ReportStyle },
+  ) => {
+    const channel = new Channel<ChatStreamEvent>()
+    channel.onmessage = onEvent
+    return invoke<GenerateSectionResult>('generate_report_section', {
+      reportId,
+      sectionId,
+      operation: opts?.operation ?? null,
+      style: opts?.style ?? null,
+      onEvent: channel,
+    })
+  },
+  /** 导出报告；返回实际落盘路径（后端会补 .md/.html/.pdf 扩展名） */
+  exportReport: (reportId: number, format: 'markdown' | 'html' | 'pdf', path: string) =>
+    invoke<string>('export_report', { reportId, format, path }),
+  createReportVersion: (reportId: number, description?: string) =>
+    invoke<number>('create_report_version', { reportId, description: description ?? null }),
+  listReportVersions: (reportId: number) =>
+    invoke<ReportVersion[]>('list_report_versions', { reportId }),
+  /** 恢复版本：后端在同一事务里先自动备份当前状态，用户不丢数据 */
+  restoreReportVersion: (reportId: number, versionId: number) =>
+    invoke<boolean>('restore_report_version', { reportId, versionId }),
+  deleteReportVersion: (reportId: number, versionId: number) =>
+    invoke<boolean>('delete_report_version', { reportId, versionId }),
   /** embedding 模型（M1）：只由专用命令读写，不经 saveConfig 整份提交 */
   getEmbeddingModel: () => invoke<EmbeddingModelConfig | null>('get_embedding_model'),
   /** 传 null = 清除配置，记忆退回重要度/新近回落 */

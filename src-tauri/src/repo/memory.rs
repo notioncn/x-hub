@@ -187,7 +187,13 @@ pub struct ScoredWorking {
 ///
 /// 命中的条目要 `touch`（last_accessed + access_count）：淘汰策略按 last_accessed 排序，
 /// 被召回过却没刷新的记忆会被当成冷的淘汰掉——用户下次问同样的事就找不回来了。
-pub fn retrieve_working(
+/// 工作层打分：读 + 算相关性 + 排序截断，**不写库**。
+///
+/// 与 [`retrieve_working`] 拆开是为了消除重复实现：召回路径要刷新访问计数
+/// （否则被召回过却没标记的冷门记忆会被淘汰策略当冷的删掉），而检索质量评估
+/// 必须只读——评估每跑一次都去改 `last_accessed`，等于观测者篡改被观测系统，
+/// 淘汰顺序就失真了。两条路径共用本函数，打分口径不可能漂。
+pub fn score_working_rows(
     conn: &Connection,
     session_id: &str,
     query: &str,
@@ -217,6 +223,16 @@ pub fn retrieve_working(
             .then(a.item.created_at.cmp(&b.item.created_at))
     });
     scored.truncate(limit.max(0) as usize);
+    Ok(scored)
+}
+
+pub fn retrieve_working(
+    conn: &Connection,
+    session_id: &str,
+    query: &str,
+    limit: i64,
+) -> Result<Vec<ScoredWorking>> {
+    let scored = score_working_rows(conn, session_id, query, limit)?;
     // 命中刷新：必须在 truncate 之后，只标记真正进了结果的那些
     let ts = now();
     for hit in &scored {
@@ -733,6 +749,142 @@ pub fn clear_all(conn: &Connection) -> Result<ClearCounts> {
     Ok(counts)
 }
 
+/// 按天数淘汰过期情景记忆（M1 隐私分层）。
+///
+/// 删除条件：**未设 `expires_at`** 且 `created_at` 超过 `retention_days` 天。
+/// 设了显式 `expires_at` 的不受此约束（用户或 AI 明确指定了过期时间，以那个为准）。
+/// `retention_days = 0` 时直接返回 0（永久保留，直到用户手动删）。
+///
+/// 为什么要这个：情景记忆是「过往会话要点」，时间一长大多已失去参考价值；
+/// 留着只会让召回候选池变大、相关性下降。自动淘汰比让用户逐条删现实得多。
+///
+/// 时间比较用 ISO-8601 字符串的字典序（底座惯例：`repo::now()` 的纳秒 UTC，
+/// 同一格式下字典序即时间序，索引与 `>` 比较都成立）。
+pub fn prune_expired_episodic(conn: &Connection, retention_days: i64) -> Result<usize> {
+    if retention_days <= 0 {
+        return Ok(0);
+    }
+    //  cutoff = 当前时间往前推 retention_days 天
+    let cutoff = chrono::Utc::now()
+        .checked_sub_signed(chrono::Duration::days(retention_days))
+        .map(|t| t.format("%Y-%m-%d %H:%M:%S%.6f").to_string())
+        .unwrap_or_default();
+    // 只删「未设 expires_at 且 created_at < cutoff」的：设了显式过期时间的由 expires_at 管
+    conn.execute(
+        "DELETE FROM episodic_memory
+         WHERE expires_at IS NULL AND created_at < ?1",
+        params![cutoff],
+    )
+}
+
+/// 取某会话最近 N 条工作记忆，**按时间正序**返回（最早的在前）。
+///
+/// 两层查询是刻意的：内层 `ORDER BY created_at DESC LIMIT n` 先截出「最近 n 条」，
+/// 外层再 `ORDER BY created_at ASC` 把它们还原成正序——模型读对话顺序才连贯，
+/// 倒序会把结论放在前提前面，摘要质量明显变差（对齐 Oracle consolidateSessionInternal）。
+/// `sequence` 用 rowid 兜底同一时间戳的多条，保证顺序稳定可复现。
+pub fn recent_working_ordered(conn: &Connection, session_id: &str, limit: i64) -> Result<Vec<WorkingMemory>> {
+    let mut stmt = conn.prepare(
+        "SELECT id, session_id, content, metadata, importance, created_at, last_accessed, access_count
+         FROM (
+             SELECT rowid AS seq, id, session_id, content, metadata, importance, created_at, last_accessed, access_count
+             FROM working_memory WHERE session_id = ?1
+             ORDER BY created_at DESC, rowid DESC LIMIT ?2
+         )
+         ORDER BY created_at ASC, seq ASC",
+    )?;
+    // 外层 SELECT 只有 8 列（seq 在内层、没往外传），索引必须从 0 起。
+    // 先前按内层 9 列写成 get(1)..get(8)，get(8) 直接越界 panic。
+    let rows = stmt.query_map(params![session_id, limit], |r| {
+        Ok(WorkingMemory {
+            id: r.get(0)?,
+            session_id: r.get(1)?,
+            content: r.get(2)?,
+            metadata: r.get(3)?,
+            importance: r.get(4)?,
+            created_at: r.get(5)?,
+            last_accessed: r.get(6)?,
+            access_count: r.get(7)?,
+        })
+    })?;
+    rows.collect()
+}
+
+/// consolidation 的原子提交结果。
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ConsolidationCommit {
+    /// 是否写入了会话摘要（episodic 层）
+    pub episodic_created: bool,
+    /// 沉淀成语义记忆（待向量化）的条数
+    pub semantic_stored: usize,
+    /// 被清掉的工作记忆条数
+    pub working_cleared: usize,
+}
+
+/// 固化提交：**插 episodic + 插 semantic + 删 working 必须在同一事务**。
+///
+/// 这是整个记忆生命周期里最需要原子的动作。拆开写的失败模式都很糟：
+/// - 删 working 成功、插 episodic 失败 → 这段对话的**全部上下文凭空消失**；
+/// - 插 episodic 成功、删 working 失败 → working 不被淘汰，下次固化又把同样的内容
+///   再摘要一遍，episodic 层堆重复条目，而用户看不出哪些是旧的。
+///
+/// Oracle 正是用 `db.transaction(() => {...})` 包这三步的。
+/// semantic 走 `insert_semantic_pending` 的同一口径（status=pending + 挂 embedding_job），
+/// 向量化由后台 worker 异步做——比 Oracle 在固化里同步向量化更好：固化不该因为
+/// embedding 服务慢而被拖住，而且进程重启队列不丢。
+///
+/// `semantic_rows` 是已筛过的候选（importance 阈值与可信类别由调用层判定），
+/// 本函数只负责「要么全写要么全不写」，不再做业务过滤。
+#[allow(clippy::too_many_arguments)]
+pub fn commit_consolidation(
+    conn: &Connection,
+    session_id: &str,
+    summary: Option<&str>,
+    key_facts: &str,
+    topics: &str,
+    importance: f64,
+    expires_at: Option<&str>,
+    semantic_rows: &[(String, String, f64)], // (content, metadata_json, importance)
+) -> Result<ConsolidationCommit> {
+    let tx = conn.unchecked_transaction()?;
+    let mut out = ConsolidationCommit::default();
+
+    // ① episodic：只在真有摘要时插（空摘要写进去是垃圾条目，还不如没有）
+    if let Some(s) = summary.map(str::trim).filter(|s| !s.is_empty()) {
+        tx.execute(
+            "INSERT INTO episodic_memory (id, thread_id, summary, key_facts, topics, importance, created_at, expires_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+            params![new_id("emem"), session_id, s, key_facts, topics, importance, now(), expires_at],
+        )?;
+        out.episodic_created = true;
+    }
+
+    // ② semantic：逐条插成 pending（同时挂 embedding_job，向量化交后台 worker）
+    for (content, metadata, imp) in semantic_rows {
+        let id = new_id("smem");
+        let ts = now();
+        tx.execute(
+            "INSERT INTO semantic_memory (id, content, embedding_status, metadata, importance, created_at, last_accessed, access_count)
+             VALUES (?1, ?2, 'pending', ?3, ?4, ?5, ?5, 0)",
+            params![id, content, metadata, imp, ts],
+        )?;
+        tx.execute(
+            "INSERT INTO embedding_job (id, memory_id, content, created_at) VALUES (?1, ?2, ?3, ?4)",
+            params![new_id("ejob"), id, content, ts],
+        )?;
+        out.semantic_stored += 1;
+    }
+
+    // ③ 删 working：只有前两步都成功后才清。一条都没沉淀时也要清——
+    //    否则这段对话永远留在 working 层占着 50 条的坑位，却再也不会被固化。
+    out.working_cleared =
+        tx.execute("DELETE FROM working_memory WHERE session_id = ?1", params![session_id])?;
+
+    tx.commit()?;
+    Ok(out)
+}
+
 /// 各层条数（界面「AI 记住了 N 条」的概览，不必把内容全拉出来）。
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, serde::Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -845,6 +997,86 @@ pub fn mark_job_dead(conn: &Connection, job_id: &str, memory_id: &str, error: &s
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn prune_zero_retention_deletes_nothing() {
+        let c = conn();
+        // 很久以前的记录，但 retention_days=0 = 永久保留
+        insert_episodic(&c, None, "远古记忆", "[]", "[]", 0.5, None).unwrap();
+        // 手动把 created_at 改到 10 年前
+        c.execute(
+            "UPDATE episodic_memory SET created_at = '2016-01-01 00:00:00.000000'",
+            [],
+        ).unwrap();
+        let n = prune_expired_episodic(&c, 0).unwrap();
+        assert_eq!(n, 0, "retention_days=0 时不该删任何东西");
+        assert_eq!(list_episodic_all(&c, None, 10).unwrap().len(), 1, "记录要还在");
+    }
+
+    #[test]
+    fn prune_deletes_old_records_without_explicit_expiry() {
+        let c = conn();
+        // 两条：一条 10 年前、一条刚刚插入，都没设 expires_at
+        insert_episodic(&c, None, "远古", "[]", "[]", 0.5, None).unwrap();
+        c.execute(
+            "UPDATE episodic_memory SET created_at = '2016-01-01 00:00:00.000000' WHERE summary = '远古'",
+            [],
+        ).unwrap();
+        insert_episodic(&c, None, "新鲜", "[]", "[]", 0.5, None).unwrap();
+
+        let n = prune_expired_episodic(&c, 90).unwrap();
+        assert_eq!(n, 1, "只删超期的那条");
+        let after = list_episodic_all(&c, None, 10).unwrap();
+        assert_eq!(after.len(), 1);
+        assert_eq!(after[0].summary, "新鲜", "新鲜的要留下");
+    }
+
+    #[test]
+    fn prune_respects_explicit_expiry_over_retention_days() {
+        let c = conn();
+        // 远古记录，但设了 expires_at 在未来（用户明确指定了保留期）
+        insert_episodic(&c, None, "有显式过期", "[]", "[]", 0.5, Some("2099-01-01 00:00:00.000000")).unwrap();
+        c.execute(
+            "UPDATE episodic_memory SET created_at = '2016-01-01 00:00:00.000000'",
+            [],
+        ).unwrap();
+        let n = prune_expired_episodic(&c, 90).unwrap();
+        assert_eq!(n, 0, "设了显式 expires_at 的不受 retention_days 约束");
+        assert_eq!(list_episodic_all(&c, None, 10).unwrap().len(), 1, "记录要还在");
+    }
+
+    #[test]
+    fn prune_only_touches_episodic_not_other_layers() {
+        let c = conn();
+        // 各层都插一条远古记录
+        insert_working(&c, "s1", "远古工作", "{}", 0.5).unwrap();
+        insert_episodic(&c, None, "远古情景", "[]", "[]", 0.5, None).unwrap();
+        insert_semantic_pending(&c, "远古语义", "{}", 0.5).unwrap();
+        set_profile(&c, "k", "远古档案", 0.5, "manual").unwrap();
+        // 把全部 created_at 改到 10 年前
+        c.execute("UPDATE working_memory SET created_at = '2016-01-01 00:00:00.000000'", []).unwrap();
+        c.execute("UPDATE episodic_memory SET created_at = '2016-01-01 00:00:00.000000'", []).unwrap();
+        c.execute("UPDATE semantic_memory SET created_at = '2016-01-01 00:00:00.000000'", []).unwrap();
+        c.execute("UPDATE user_profile SET updated_at = '2016-01-01 00:00:00.000000'", []).unwrap();
+
+        let n = prune_expired_episodic(&c, 90).unwrap();
+        assert_eq!(n, 1, "只删情景层那条");
+        // 其余三层不受影响
+        assert_eq!(list_working_all(&c, None, 10).unwrap().len(), 1, "工作层不动");
+        assert_eq!(list_semantic_all(&c, None, 10).unwrap().len(), 1, "语义层不动");
+        assert_eq!(list_profile(&c).unwrap().len(), 1, "档案层不动");
+    }
+
+    #[test]
+    fn prune_negative_days_treated_as_zero() {
+        let c = conn();
+        insert_episodic(&c, None, "远古", "[]", "[]", 0.5, None).unwrap();
+        c.execute("UPDATE episodic_memory SET created_at = '2016-01-01 00:00:00.000000'", []).unwrap();
+        // 负数是脏配置，按 0 处理（不删）
+        let n = prune_expired_episodic(&c, -10).unwrap();
+        assert_eq!(n, 0, "负数 retention_days 不删任何东西");
+        assert_eq!(list_episodic_all(&c, None, 10).unwrap().len(), 1);
+    }
 
     fn conn() -> Connection {
         let c = crate::db::init_in_memory().unwrap();
@@ -1218,6 +1450,140 @@ mod tests {
         let live = retrieve_episodic(&c, "架构评审", 50).unwrap();
         assert_eq!(live.items.len(), 1, "实际 {:?}", live.items.iter().map(|r| &r.item.summary).collect::<Vec<_>>());
         assert_eq!(live.items[0].item.summary, "架构评审的会议纪要");
+    }
+
+    // ---- consolidation：原子提交 ----
+
+    #[test]
+    fn recent_working_ordered_returns_oldest_first_within_cap() {
+        let c = conn();
+        // 插 60 条（超过 WORKING_LIMIT=50 与 MAX 取 20 的双重边界）
+        for i in 0..60 {
+            insert_working(&c, "sx", &format!("第{i}条"), "{}", 0.5).unwrap();
+        }
+        let got = recent_working_ordered(&c, "sx", 20).unwrap();
+        assert_eq!(got.len(), 20, "取最近 20 条");
+        // 正序：最早在前。working 层按 WORKING_LIMIT 淘汰后只剩最近 50 条，
+        // 再取其最近 20 → 应是第 40..59 条，且按插入顺序（时间正序）排列
+        let contents: Vec<&str> = got.iter().map(|w| w.content.as_str()).collect();
+        assert_eq!(contents[0], "第40条", "内层 DESC LIMIT 20 + 外层 ASC 要还原成正序");
+        assert_eq!(*contents.last().unwrap(), "第59条");
+        // 严格递增，证明不是靠 SQLite 行序碰巧对了
+        for w in contents.windows(2) {
+            assert!(w[0] < w[1], "顺序必须正序：{} 不在 {} 之前", w[0], w[1]);
+        }
+    }
+
+    #[test]
+    fn recent_working_ordered_isolates_sessions() {
+        let c = conn();
+        insert_working(&c, "sa", "甲会话", "{}", 0.5).unwrap();
+        insert_working(&c, "sb", "乙会话", "{}", 0.5).unwrap();
+        let got = recent_working_ordered(&c, "sa", 20).unwrap();
+        assert_eq!(got.len(), 1);
+        assert_eq!(got[0].content, "甲会话", "按会话隔离，不能串");
+    }
+
+    #[test]
+    fn commit_consolidation_writes_all_three_layers_atomically() {
+        let c = conn();
+        // 先攒 3 条 working（其中 2 条够重要且可信，该沉淀成 semantic）
+        insert_working(&c, "s1", "上下文一", r#"{"type":"explicit_user_fact"}"#, 0.9).unwrap();
+        insert_working(&c, "s1", "上下文二", r#"{"type":"user_confirmed"}"#, 0.7).unwrap();
+        insert_working(&c, "s1", "上下文三", "{}", 0.2).unwrap();
+
+        let semantics = vec![
+            ("上下文一".to_string(), r#"{"type":"explicit_user_fact"}"#.to_string(), 0.9),
+            ("上下文二".to_string(), r#"{"type":"user_confirmed"}"#.to_string(), 0.7),
+        ];
+        let out = commit_consolidation(
+            &c,
+            "s1",
+            Some("这段定了向量方案"),
+            "[\"用 BLOB\"]",
+            "[\"M1\"]",
+            0.8,
+            Some("2099-01-01 00:00:00.000000"),
+            &semantics,
+        )
+        .unwrap();
+
+        assert!(out.episodic_created);
+        assert_eq!(out.semantic_stored, 2);
+        assert_eq!(out.working_cleared, 3, "该会话的 working 全清");
+        // episodic 落库且带 expires_at
+        let eps = list_episodic_all(&c, None, 10).unwrap();
+        assert_eq!(eps.len(), 1);
+        assert_eq!(eps[0].summary, "这段定了向量方案");
+        assert_eq!(eps[0].thread_id.as_deref(), Some("s1"), "要记住是哪次会话");
+        assert!(eps[0].expires_at.is_some());
+        // semantic 落成 pending 并挂上向量化队列（向量化交后台 worker，不在固化里同步做）
+        let sems = list_semantic_all(&c, None, 10).unwrap();
+        assert_eq!(sems.len(), 2);
+        assert!(sems.iter().all(|s| s.embedding_status == "pending"));
+        assert_eq!(pending_count(&c).unwrap(), 2, "每条 semantic 都要排队向量化");
+        // working 清空
+        assert_eq!(count_working(&c, "s1"), 0);
+    }
+
+    /// 空摘要不插 episodic：写进去是垃圾条目，还不如没有。
+    #[test]
+    fn commit_consolidation_skips_blank_summary() {
+        let c = conn();
+        insert_working(&c, "s1", "只有上下文", "{}", 0.3).unwrap();
+        let out = commit_consolidation(&c, "s1", Some("   "), "[]", "[]", 0.5, None, &[]).unwrap();
+        assert!(!out.episodic_created, "空白摘要不该产生 episodic 条目");
+        assert_eq!(out.working_cleared, 1, "working 仍要清掉（否则永远占着坑位再也不会被固化）");
+        assert_eq!(list_episodic_all(&c, None, 10).unwrap().len(), 0);
+    }
+
+    /// 一条都没沉淀时也要清 working：否则这段对话永远留在 working 层
+    /// 占着 50 条的坑位，却再也不会被固化（Oracle 的同一口径）。
+    #[test]
+    fn commit_consolidation_clears_working_even_with_nothing_to_keep() {
+        let c = conn();
+        insert_working(&c, "s1", "闲聊一", "{}", 0.1).unwrap();
+        insert_working(&c, "s1", "闲聊二", "{}", 0.1).unwrap();
+        let out = commit_consolidation(&c, "s1", None, "[]", "[]", 0.5, None, &[]).unwrap();
+        assert!(!out.episodic_created);
+        assert_eq!(out.semantic_stored, 0);
+        assert_eq!(out.working_cleared, 2);
+        assert_eq!(count_working(&c, "s1"), 0);
+    }
+
+    /// 只影响目标会话：别的会话与别的层的记忆不能被连带清掉。
+    #[test]
+    fn commit_consolidation_does_not_touch_other_sessions() {
+        let c = conn();
+        insert_working(&c, "target", "目标会话", "{}", 0.5).unwrap();
+        insert_working(&c, "other", "别的会话", "{}", 0.5).unwrap();
+        let before_sem = {
+            let id = insert_semantic_pending(&c, "既有语义", "{}", 0.5).unwrap();
+            id
+        };
+        commit_consolidation(&c, "target", Some("摘要"), "[]", "[]", 0.5, None, &[]).unwrap();
+        assert_eq!(count_working(&c, "other"), 1, "别的会话 working 不动");
+        assert!(get_semantic_exists(&c, &before_sem), "既有 semantic 不动");
+        assert_eq!(pending_count(&c).unwrap(), 1, "既有向量化队列不动");
+    }
+
+    fn count_working(c: &Connection, sid: &str) -> i64 {
+        c.query_row(
+            "SELECT COUNT(*) FROM working_memory WHERE session_id = ?1",
+            params![sid],
+            |r| r.get(0),
+        )
+        .unwrap()
+    }
+
+    fn get_semantic_exists(c: &Connection, id: &str) -> bool {
+        c.query_row(
+            "SELECT COUNT(*) FROM semantic_memory WHERE id = ?1",
+            params![id],
+            |r| r.get::<_, i64>(0),
+        )
+        .unwrap()
+            > 0
     }
 
     #[test]
