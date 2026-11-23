@@ -16,7 +16,6 @@ import { SETTINGS_INDEX, type SettingsIndexEntry } from './settingsIndex.generat
 import { GROUP_LABEL, SECTION_GROUP, SECTION_LABEL, type SectionId } from '../utils/settingsSections'
 import { useFocusTrap } from '../composables/useFocusTrap'
 import { markdownPlainText } from '../utils/markdown'
-import { normalizeShortcutDisplay } from '../composables/useShortcutRecorder'
 import { IS_MAC } from '../utils/platform'
 
 const props = defineProps<{

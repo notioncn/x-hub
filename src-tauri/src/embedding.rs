@@ -495,13 +495,25 @@ mod tests {
         }
         assert_eq!(mem::pending_count(&c).unwrap(), 0);
 
-        let hits = mem::search_semantic(&c, &vecs[0], &m.model, 3).unwrap().items;
-        assert_eq!(hits.len(), 3);
-        // 排名第一必须是它自己（余弦 1.0），第二是同义句，第三是无关句
-        assert_eq!(hits[0].item.content, texts[0]);
-        assert!((hits[0].score - 1.0).abs() < 1e-3);
+        let res = mem::search_semantic(&c, &vecs[0], &m.model, 3).unwrap();
+        // 用引用而不是 move：后面还要读 res.pool_limited 与 res.items.len()
+        let hits = &res.items;
+        // 排名与阈值行为（综合分 = similarity*0.7 + importance*0.3，importance 一律 0.5）：
+        //   自身  sim=1.0    → 0.700 + 0.150 = 0.850
+        //   同义  sim≈0.692  → 0.484 + 0.150 = 0.634
+        //   无关  sim≈0.243  → 0.170 + 0.150 = 0.320  ← 刚过 0.3 阈值
+        // 也就是说阈值的真实含义是「sim > (0.3 − 0.3*importance) / 0.7」：
+        // importance=0.5 时约等于 sim > 0.214。这是 Oracle 调过的平衡点——
+        // importance 提供 0.15 的固定地板，所以中等重要度的条目只要沾一点边就能进来。
+        // 记录这个事实而不是掩盖它：它决定了「为什么这条无关句还在结果里」。
+        assert_eq!(hits.len(), 3, "三条都该过阈值；实际 {}", res.items.len());
+        assert_eq!(hits[0].item.content, texts[0], "排名第一必须是查询自身");
+        assert!((hits[0].score - 0.85f32).abs() < 1e-3, "加权分应为 0.85，实际 {}", hits[0].score);
         assert_eq!(hits[1].item.content, texts[1], "同义句应排在无关句之前");
         assert_eq!(hits[2].item.content, texts[2]);
+        // 排序单调递减，且无关句确实是垫底那条
+        assert!(hits[0].score > hits[1].score && hits[1].score > hits[2].score);
+        assert!(hits[2].score > mem::MIN_SEMANTIC_SCORE as f32);
 
         // 4) 维度不匹配的查询必须一无所获（正确性护栏：不可比的向量不参与检索）
         let mut wrong = vecs[0].clone();

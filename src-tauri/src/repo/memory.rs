@@ -416,9 +416,9 @@ const SCAN_HALF: i64 = MAX_SCAN_ROWS / 2;
 /// 排在一句「表述平淡但是核心事实」之前；更重要的是，毫不相关的噪声（余弦 0.05）
 /// 也会被塞进 top_k 喂给模型——白烧上下文，还容易让模型据此得出错误结论。
 /// 掺入 importance 是让「用户明确强调过的事」有优先权，阈值是把噪声挡在外面。
-const SIMILARITY_WEIGHT: f64 = 0.7;
-const IMPORTANCE_WEIGHT: f64 = 0.3;
-const MIN_SEMANTIC_SCORE: f64 = 0.3;
+pub const SIMILARITY_WEIGHT: f64 = 0.7;
+pub const IMPORTANCE_WEIGHT: f64 = 0.3;
+pub const MIN_SEMANTIC_SCORE: f64 = 0.3;
 
 /// 余弦检索结果 + 是否发生了候选池降级。
 ///
@@ -920,10 +920,18 @@ mod tests {
         let res = search_semantic(&c, &[1.0, 0.0], "m1", 10).unwrap();
         assert!(res.items.is_empty(), "正交噪声不该进结果，实际 {:?}", res.items.iter().map(|r| &r.item.content).collect::<Vec<_>>());
 
-        // 同一条改成与查询同向，就能被召回（证明它没被别的条件误杀）
-        mark_job_ready(&c, &job_id(&c, &noise), &noise, &[1.0, 0.0], "m1").unwrap();
+        // 同一条改成与查询同向就能被召回（证明它没被别的条件误杀）。
+        // 这里**不能再调 mark_job_ready**：第一次调用已经把 embedding_job 行删了，
+        // 第二次查 job_id 会 QueryReturnedNoRows。直接 UPDATE 语义行的向量列即可。
+        c.execute(
+            "UPDATE semantic_memory SET embedding = ?1 WHERE id = ?2",
+            params![encode_embedding(&[1.0f32, 0.0]), noise],
+        )
+        .unwrap();
         let res2 = search_semantic(&c, &[1.0, 0.0], "m1", 10).unwrap();
         assert_eq!(res2.items.len(), 1, "同向后该能召回");
+        // 同向 + importance 1.0 → 综合分 1.0
+        assert!((res2.items[0].score - 1.0f32).abs() < 1e-6, "实际 {}", res2.items[0].score);
     }
 
     /// 候选池护栏（对齐 ClawclAI「候选池超过 1000 条时降级为有界的重要与最近候选」）。
@@ -1186,17 +1194,30 @@ mod tests {
     #[test]
     fn list_episodic_all_includes_expired_but_recall_excludes() {
         let c = conn();
-        insert_episodic(&c, None, "未过期", "[]", "[]", 0.5, None).unwrap();
-        // 过期时间设在很久以前 → 已过期
-        insert_episodic(&c, None, "已过期", "[]", "[]", 0.9, Some("2000-01-01 00:00:00.000000")).unwrap();
+        // 两条摘要都含查询词：这样召回只剩一条时，排除原因**只能是过期**，
+        // 不会被相关性过滤混淆（上一版查询词写成「知识」而摘要里没有，
+        // 两条都被 relevance 挡掉，测试就什么也没证明）
+        insert_episodic(&c, None, "架构评审的会议纪要", "[]", "[]", 0.5, None).unwrap();
+        // 过期时间设在很久以前 → 已过期；importance 反而更高，
+        // 证明「被排除」不是因为排序靠后
+        insert_episodic(
+            &c,
+            None,
+            "架构评审的会议纪要（旧）",
+            "[]",
+            "[]",
+            0.9,
+            Some("2000-01-01 00:00:00.000000"),
+        )
+        .unwrap();
 
         // 界面列表要看得见过期项（用户得能删它）
         let all = list_episodic_all(&c, None, 50).unwrap();
         assert_eq!(all.len(), 2, "界面要能看到含过期的全部情景记忆");
-        // 召回路径必须排除过期项（查询词与两条摘要都相关，所以排除只能来自过期判断）
-        let live = retrieve_episodic(&c, "知识", 50).unwrap();
-        assert_eq!(live.items.len(), 1);
-        assert_eq!(live.items[0].item.summary, "未过期");
+        // 召回路径必须排除过期项
+        let live = retrieve_episodic(&c, "架构评审", 50).unwrap();
+        assert_eq!(live.items.len(), 1, "实际 {:?}", live.items.iter().map(|r| &r.item.summary).collect::<Vec<_>>());
+        assert_eq!(live.items[0].item.summary, "架构评审的会议纪要");
     }
 
     #[test]
