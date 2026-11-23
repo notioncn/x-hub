@@ -1,6 +1,6 @@
 <script setup lang="ts">
 import { computed, inject, nextTick, onBeforeUnmount, onMounted, provide, ref, watch } from 'vue'
-import { Check, CheckCheck, ChevronLeft, ChevronRight, Download, ListTodo, Plus, X } from 'lucide-vue-next'
+import { Check, CheckCheck, ChevronLeft, ChevronRight, Download, ListTodo, Plus, Trash2, X } from 'lucide-vue-next'
 import { isTauri, tauriApi } from '../api/tauri'
 import { useStore } from '../stores/workbench'
 import type { Todo, TodoOccurrence, TodoTag } from '../api/tauri'
@@ -20,6 +20,7 @@ import {
   dueBadge,
   fmtDueFull,
   fmtHM,
+  inDoneHorizon,
   inHorizon,
   isoKey,
   nextRepeatLabel,
@@ -94,12 +95,22 @@ function hasTag(t: Todo): boolean {
   return hasAnyTag(t.id)
 }
 
-/** 每个标签挂着的未完成待办数：chip 上直接给计数，让「点标签 = 查待办」这件事
- *  一眼可见（此前 chips 太像纯展示徽标，过滤能力没有被发现） */
+/** 当前形态下的范围命中：未完成与已完成用**同一个时间锚**（有截止按截止，没截止按
+ *  创建时间，见 todoSchedule.scopeAnchorOf），差别只在未完成多了置顶/逾期常显保障。
+ *  与标签筛选（hasTag，OR 语义）叠加。 */
+function inScope(t: Todo): boolean {
+  return showDone.value
+    ? inDoneHorizon(t, horizon.value, today.value)
+    : inHorizon(t, horizon.value, today.value)
+}
+
+/** 每个标签挂着的待办数（跟随当前形态与范围：chip 计数 = 点它会筛出多少条）：
+ *  chip 上直接给计数，让「点标签 = 查待办」这件事一眼可见 */
 const tagCounts = computed(() => {
   const map = new Map<number, number>()
   for (const t of topTodos.value) {
-    if (t.done) continue
+    if (showDone.value ? !t.done : t.done) continue
+    if (!inScope(t)) continue
     for (const id of store.todoTagIds(t.id)) map.set(id, (map.get(id) ?? 0) + 1)
   }
   return map
@@ -110,24 +121,26 @@ const topTodos = computed(() =>
 )
 
 const visible = computed(() =>
-  topTodos.value.filter((t) => (showDone.value ? t.done : !t.done) && hasTag(t) && (showDone.value || inHorizon(t, horizon.value, today.value))),
+  topTodos.value.filter((t) => (showDone.value ? t.done : !t.done) && hasTag(t) && inScope(t)),
 )
 
 /** 各范围档的命中数（与 visible 同一过滤基底，只换范围档）。范围切换只影响「未来日期」
- *  的条目——置顶/逾期/无截止在任何范围下都常显（inHorizon 的既定口径），待办多是这几类时
- *  列表肉眼无变化，容易被当成「切了没反应」；按钮上直接给计数，让筛选生效看得见 */
+ *  的条目——置顶/逾期在任何范围下都常显（inHorizon 的既定口径），待办多是这几类时
+ *  列表肉眼无变化，容易被当成「切了没反应」；按钮上直接给计数，让筛选生效看得见。
+ *  已完成形态换 inDoneHorizon（同一时间锚、无常显例外），各档计数同样分档变化 */
 const horizonCounts = computed(() => {
   const map = new Map<Horizon, number>()
   for (const h of HORIZONS) {
     map.set(
       h.key,
-      topTodos.value.filter((t) => (showDone.value ? t.done : !t.done) && hasTag(t) && (showDone.value || inHorizon(t, h.key, today.value))).length,
+      topTodos.value.filter((t) => (showDone.value ? t.done : !t.done) && hasTag(t) && (showDone.value ? inDoneHorizon(t, h.key, today.value) : inHorizon(t, h.key, today.value))).length,
     )
   }
   return map
 })
 
-/** 分组：置顶 → 逾期 → 今天 → 本周 → 本月 → 以后 → 无日期（组内按手动排序/创建时间） */
+/** 分组：置顶 → 逾期 → 今天 → 本周 → 本月 → 以后 → 无日期（按截止日，无截止进「无日期」；
+ *  未完成/已完成同一套分组，组内按手动排序/创建时间） */
 const groups = computed(() => {
   const buckets: Todo[][] = VIEW_GROUP_META.map(() => [])
   for (const t of visible.value) buckets[viewGroupOf(t, today.value)].push(t)
@@ -406,8 +419,12 @@ function onRowConfirm() {
 // ---- 删除（父条目级联删子）+ 撤销恢复，由 TodoRow 经 provide 调用 ----
 // 与 TodoCard 同一套语义（同一份 useTodoRestore）：删除是不可逆操作，给一条可撤销提示兜住误点。
 const restoreTodo = useTodoRestore()
+/** 在途删除：明细行的删除按钮快速双击会连发两次 click，防重复提交 */
+const removingIds = new Set<number>()
 
 async function removeTodo(t: Todo) {
+  if (removingIds.has(t.id) || !store.state.todos.some((x) => x.id === t.id)) return
+  removingIds.add(t.id)
   const kids = store.state.todos.filter((x) => x.parent_id === t.id)
   // 标签关联是 ON DELETE CASCADE，删除后查不回来 → 删前先抓快照
   const tagIds = store.todoTagIds(t.id)
@@ -416,6 +433,8 @@ async function removeTodo(t: Todo) {
   } catch {
     showToast('删除失败，请重试')
     return
+  } finally {
+    removingIds.delete(t.id)
   }
   showToast(
     kids.length ? `已删除「${t.title}」及 ${kids.length} 条子待办` : `已删除「${t.title}」`,
@@ -596,7 +615,9 @@ function toExportItem(t: Todo): TodoExportItem {
   }
 }
 
-/** 导出为 Markdown：按视图分组（置顶/逾期/今天/本周…）组装 → 保存对话框选路径 → 落盘 */
+/** 导出为 Markdown：按视图分组（置顶/逾期/今天/本周…）组装 → 保存对话框选路径 → 落盘。
+ *  内容跟随当前「范围 + 标签 + 未完成/已完成」筛选，与列表同一份时间锚
+ *  （有截止按截止，没截止按创建），已完成数据同样按这个口径落范围档 */
 async function exportTodos() {
   if (!isTauri() || exporting.value || !visible.value.length) return
   const scopeLabel = HORIZONS.find((h) => h.key === horizon.value)?.label ?? '全部'
@@ -916,7 +937,7 @@ function onVirtualDown(e: PointerEvent) {
         <!-- data-todo-list：子待办拖到本容器内的空白处 = 升为顶级（TodoRow 升挂落点判定范围） -->
         <div ref="bodyRef" class="tv-scroll" data-todo-list>
           <p v-if="!groups.length" class="tv-empty">
-            {{ tagFilter.length ? '没有符合所选标签的待办' : '这个范围里没有待办' }}
+            {{ tagFilter.length ? '没有符合所选标签的待办' : showDone ? '这个范围里没有已完成的待办' : '这个范围里没有待办' }}
           </p>
           <div v-for="g in groups" :key="g.label" class="tv-group" :data-group="g.label">
             <div
@@ -1125,6 +1146,16 @@ function onVirtualDown(e: PointerEvent) {
                   <span class="tv-dv-title">{{ t.title }}</span>
                   <span class="tv-dv-time">{{ t.due_at ? fmtHM(t.due_at) : '' }}</span>
                 </button>
+                <!-- 悬浮删除：与左列表 TodoRow 同一套删除语义（级联删子 + toast 撤销），无二次确认 -->
+                <button
+                  type="button"
+                  class="tv-dv-del"
+                  :title="kidsOf.get(t.id)?.length ? '删除（级联删除子待办）' : '删除'"
+                  :aria-label="kidsOf.get(t.id)?.length ? `删除「${t.title}」及其子待办` : `删除「${t.title}」`"
+                  @click="removeTodo(t)"
+                >
+                  <Trash2 :size="12" :stroke-width="2" />
+                </button>
               </div>
             </template>
             <template v-if="selectedDayParts.done.length">
@@ -1154,6 +1185,15 @@ function onVirtualDown(e: PointerEvent) {
                 >
                   <span class="tv-dv-title">{{ t.title }}</span>
                   <span class="tv-dv-time">{{ doneRowTime(t) }}</span>
+                </button>
+                <button
+                  type="button"
+                  class="tv-dv-del"
+                  :title="kidsOf.get(t.id)?.length ? '删除（级联删除子待办）' : '删除'"
+                  :aria-label="kidsOf.get(t.id)?.length ? `删除「${t.title}」及其子待办` : `删除「${t.title}」`"
+                  @click="removeTodo(t)"
+                >
+                  <Trash2 :size="12" :stroke-width="2" />
                 </button>
               </div>
             </template>
@@ -1880,6 +1920,34 @@ function onVirtualDown(e: PointerEvent) {
   flex-shrink: 0;
   font-size: 0.68rem;
   color: var(--text-4);
+}
+/* 悬浮删除钮（当天明细行）：hover/键盘聚焦所在行时展宽浮现（width 0→22px 过渡），
+   右侧时间戳平滑让位不跳动；图标与 hover 红底语义跟左列表 .todo-del 同款 */
+.tv-dv-del {
+  flex-shrink: 0;
+  width: 0;
+  height: 22px;
+  padding: 0;
+  border: none;
+  border-radius: var(--radius-sm);
+  background: transparent;
+  color: var(--text-3);
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  overflow: hidden;
+  cursor: pointer;
+  opacity: 0;
+  transition: width 0.15s ease, opacity 0.15s ease, background 0.18s, color 0.18s;
+}
+.tv-dayview-row:hover .tv-dv-del,
+.tv-dayview-row:focus-within .tv-dv-del {
+  width: 22px;
+  opacity: 1;
+}
+.tv-dv-del:hover {
+  background: var(--c-red-soft);
+  color: var(--c-red-ink);
 }
 /* 当天明细的分段标题：未完成 / 已完成各占一段，完成时间不与截止时间混排 */
 .tv-dv-sub {

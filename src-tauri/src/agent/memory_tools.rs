@@ -221,18 +221,25 @@ fn recall_impl(args: &Value, ctx: ToolCtx) -> ToolOutcome {
         }
     }
 
-    // ② 情景层（未过期的会话要点）
-    if let Ok(rows) = mem::list_episodic(ctx.conn, top_k) {
-        for r in &rows {
-            let mut text = format!("{}（{}）", cap_item(&r.summary), r.created_at);
-            let facts: Value = serde_json::from_str(&r.key_facts).unwrap_or(Value::Null);
-            if let Some(arr) = facts.as_array() {
-                if !arr.is_empty() {
-                    text.push_str(&format!("｜关键事实：{}", join_arr(arr)));
-                }
+    // ② 情景层：未过期 + 关键词相关性过滤（这层没有向量，靠 compute_relevance）
+    match mem::retrieve_episodic(ctx.conn, query, top_k) {
+        Ok(res) => {
+            if res.pool_limited {
+                note.push_str("情景候选池降级，只在有界集合内比对；");
             }
-            items.push(Recalled { source: "episodic", text });
+            for r in &res.items {
+                let mut text = format!("{}（{}）", cap_item(&r.item.summary), r.item.created_at);
+                let facts: Value =
+                    serde_json::from_str(&r.item.key_facts).unwrap_or(Value::Null);
+                if let Some(arr) = facts.as_array() {
+                    if !arr.is_empty() {
+                        text.push_str(&format!("｜关键事实：{}", join_arr(arr)));
+                    }
+                }
+                items.push(Recalled { source: "episodic", text });
+            }
         }
+        Err(e) => note.push_str(&format!("情景层检索出错（{e}）；")),
     }
 
     // ③ 档案层：量小全给
@@ -248,18 +255,24 @@ fn recall_impl(args: &Value, ctx: ToolCtx) -> ToolOutcome {
         }
     }
 
-    // ④ 工作记忆：按会话隔离，只给当前会话
+    // ④ 工作记忆：按会话隔离 + 关键词相关性过滤（命中会刷新 last_accessed，
+    // 否则按 last_accessed 淘汰的策略会把「被召回过却没标记」的记忆当冷的删掉）
     match ctx.session_id() {
-        Some(sid) => {
-            if let Ok(rows) = mem::list_working(ctx.conn, sid, top_k) {
+        Some(sid) => match mem::retrieve_working(ctx.conn, sid, query, top_k) {
+            Ok(rows) => {
                 for r in &rows {
                     items.push(Recalled {
                         source: "working",
-                        text: format!("{}（重要度 {:.2}）", cap_item(&r.content), r.importance),
+                        text: format!(
+                            "{}（重要度 {:.2}）",
+                            cap_item(&r.item.content),
+                            r.item.importance
+                        ),
                     });
                 }
             }
-        }
+            Err(e) => note.push_str(&format!("工作层检索出错（{e}）；")),
+        },
         None => note.push_str("无会话上下文，工作记忆层跳过；"),
     }
 

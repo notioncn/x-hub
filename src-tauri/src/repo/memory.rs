@@ -1193,10 +1193,10 @@ mod tests {
         // 界面列表要看得见过期项（用户得能删它）
         let all = list_episodic_all(&c, None, 50).unwrap();
         assert_eq!(all.len(), 2, "界面要能看到含过期的全部情景记忆");
-        // 召回路径必须排除过期项
-        let live = list_episodic(&c, 50).unwrap();
-        assert_eq!(live.len(), 1);
-        assert_eq!(live[0].summary, "未过期");
+        // 召回路径必须排除过期项（查询词与两条摘要都相关，所以排除只能来自过期判断）
+        let live = retrieve_episodic(&c, "知识", 50).unwrap();
+        assert_eq!(live.items.len(), 1);
+        assert_eq!(live.items[0].item.summary, "未过期");
     }
 
     #[test]

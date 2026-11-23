@@ -2,7 +2,7 @@
   "$schema": "../node_modules/@tauri-apps/cli/config.schema.json",
   "productName": "x-hub",
   "mainBinaryName": "x-hub",
-  "version": "0.9.10",
+  "version": "0.9.13",
   "identifier": "com.xhub.app",
   "build": {
     "frontendDist": "../dist",
@@ -24,6 +24,7 @@
         "center": true,
         "visible": false,
         "decorations": false,
+        "transparent": true,
         "shadow": false
       }
     ],

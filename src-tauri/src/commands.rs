@@ -233,6 +233,12 @@ pub fn open_url_with_browser(
 
 #[tauri::command]
 pub fn launch_resource(state: State<'_, DbState>, id: i64) -> Result<(), String> {
+    launch_resource_inner(&state, id)
+}
+
+/// `launch_resource` 的内核（抽出供搜索浮窗复用，保证两条路径行为逐字一致：
+/// 含「程序已在运行则调度到前台」与 `resource::touch` 最近使用打点）。
+pub fn launch_resource_inner(state: &State<'_, DbState>, id: i64) -> Result<(), String> {
     let conn = state.0.lock().map_err(|e| e.to_string())?;
     let res = resource::get(&conn, id).map_err(err_str)?;
     match res.kind {
@@ -1985,17 +1991,24 @@ pub fn search_all(state: State<'_, DbState>, keyword: String) -> Result<SearchRe
     let resources = resource::search(&conn, &keyword).map_err(err_str)?;
     let notes = note::search(&conn, &keyword).map_err(err_str)?;
     let todos = todo::search(&conn, &keyword).map_err(err_str)?;
+    let snippets = snippet::search(&conn, &keyword).map_err(err_str)?;
+    // 剪贴板历史复用浮层的 list 检索（content/html/来源 LIKE，置顶优先），上限 10 条
+    let clipboard_items = clipboard::list(&conn, Some(&keyword), 10, 0).map_err(err_str)?;
     log::debug!(
-        "全局搜索「{}」: 资源 {} 条, 笔记 {} 条, 待办 {} 条",
+        "全局搜索「{}」: 资源 {} 条, 笔记 {} 条, 待办 {} 条, 提示词 {} 条, 剪贴板 {} 条",
         keyword,
         resources.len(),
         notes.len(),
-        todos.len()
+        todos.len(),
+        snippets.len(),
+        clipboard_items.len()
     );
     Ok(SearchResult {
         resources,
         notes,
         todos,
+        snippets,
+        clipboard: clipboard_items,
     })
 }
 
@@ -2085,6 +2098,37 @@ pub fn set_window_always_on_top(webview: tauri::Webview, value: bool) -> Result<
         .set_always_on_top(value)
         .map_err(|e| e.to_string())?;
     log::info!("窗口置顶: {}", if value { "开" } else { "关" });
+    Ok(())
+}
+
+/// 工作台外框圆角的底色：圆角要透出桌面，页面侧只负责 #app 的圆角裁剪，
+/// 窗口侧绝不能有任何 GDI 底色填充——tao 的 WM_ERASEBKGND 用 CreateSolidBrush(RGB) 填充、
+/// 丢弃 alpha，`Color(0,0,0,0)` 并不是透明而是不透明黑，填充像素会透过 webview 的透明区
+/// （#app 圆角外）显示为四角黑/白残块。因此圆角态窗口侧 `set_background_color(None)`
+/// （完全不填充，DWM 表面保持零初始化全透明——与各透明浮窗同口径），webview 侧才设
+/// alpha=0 真透明（WebView2 认 alpha；runtime 会把 None 折算成不透明白，必须显式传值）。
+/// 关闭圆角时两侧回主题底色（保留启动防闪白的行为）。
+/// 启动时 lib.rs 按 config.workbench_rounded 直接选底色；运行期切换由前端（themeCore）调用。
+/// 注：窗口表面已积累的填充像素无法就地清除，会话内「直角 → 圆角」切换后四角残留
+/// 主题色属预期，重启窗口即全新表面。
+#[tauri::command]
+pub fn apply_workbench_background(app: tauri::AppHandle, rounded: bool) -> Result<(), String> {
+    let Some(window) = crate::main_window(&app) else {
+        return Ok(());
+    };
+    let bg = if rounded {
+        None
+    } else if crate::config::load().theme_mode == "dark" {
+        Some(tauri::window::Color(18, 19, 27, 255))
+    } else {
+        Some(tauri::window::Color(236, 239, 246, 255))
+    };
+    window.set_background_color(bg).map_err(|e| e.to_string())?;
+    if let Some(webview) = app.get_webview("main") {
+        webview
+            .set_background_color(bg.or(Some(tauri::window::Color(0, 0, 0, 0))))
+            .map_err(|e| e.to_string())?;
+    }
     Ok(())
 }
 

@@ -5,8 +5,16 @@
 // 于是先出现一段空白再显示内容。现在外壳 + 当前大类按需加载，切大类才取对应面板。
 // 样式统一在 ./settings/shared.css（规则带 .settings-view 前缀，避免外移后污染其它视图）。
 import { computed, defineAsyncComponent, nextTick, onBeforeUnmount, onMounted, ref } from 'vue';
-import { Bot, ChevronRight, CircleHelp, Database, LayoutGrid, Palette, Puzzle, Search, Settings, Sparkles, User, X } from 'lucide-vue-next';
+import { ChevronRight, Search, X } from 'lucide-vue-next';
 import { SETTINGS_INDEX } from './settingsIndex.generated';
+import {
+  GROUPS,
+  SECTIONS,
+  SECTION_GROUP,
+  SECTION_LABEL,
+  type GroupId,
+  type SectionId,
+} from '../utils/settingsSections';
 import PanelLoading from './settings/PanelLoading.vue';
 
 const props = defineProps<{ initialSection?: string }>()
@@ -18,84 +26,10 @@ const emit = defineEmits<{
 }>()
 
 // ---- 两级分类导航 ----
-// 左栏只列 5 个大类，当前大类的子项在它下方缩进展开；右侧**只挂载当前大类**的分区。
+// 左栏列 10 个大类，当前大类的子项在它下方缩进展开；右侧**只挂载当前大类**的分区。
 // 为什么不再「全量渲染 + 滚动锚点」：12 个分区一次性挂载（模板近 2000 行）会让点开设置时
-// 先空白一段再出现内容。分区归属集中在 SECTION_GROUP 一张表里，模板中每个 section 只写自己的 id。
-const SECTIONS = [
-  { id: 'general', label: '常规' },
-  { id: 'ball', label: '悬浮球' },
-  { id: 'assistant', label: '助手' },
-  { id: 'ai', label: '面板' },
-  { id: 'credit', label: '额度' },
-  { id: 'providers', label: '供应商' },
-  { id: 'suda', label: '速达' },
-  { id: 'notes', label: '速记' },
-  { id: 'appearance', label: '外观' },
-  { id: 'workbench', label: '工作台' },
-  { id: 'shortcut', label: '快捷键' },
-  { id: 'clipboard', label: '剪贴板' },
-  // GIF 录制（2026-10-31）：截图/GIF 录屏功能设置分区（默认帧率/保存目录）。
-  // ⚠️ 左栏子项由 SECTIONS + SECTION_GROUP 自动派生，面板 section 的 id 必须与这里一致
-  { id: 'gif', label: 'GIF 录制' },
-  { id: 'online', label: '联网' },
-  { id: 'mem', label: '性能' },
-  { id: 'account', label: '账号' },
-  { id: 'extensions', label: '扩展' },
-  { id: 'skills', label: 'Skills' },
-  { id: 'data', label: '数据' },
-  // 云同步（2026-11-02）：手机扫码配对 + E2EE，挂「数据与关于」大类（docs/sync-protocol.md §8.4）
-  { id: 'sync', label: '云同步' },
-  { id: 'about', label: '关于' },
-  // 使用说明（2026-10-24）：正文是仓库 docs/user-guide.md，面板内联渲染（见 GuidePanel.vue）
-  { id: 'guide', label: '使用说明' },
-] as const
-
-type SectionId = (typeof SECTIONS)[number]['id']
-
-const GROUPS = [
-  { id: 'general', label: '常规', icon: Settings },
-  { id: 'appearance', label: '外观', icon: Palette },
-  { id: 'workbench', label: '工作台', icon: LayoutGrid },
-  // AI 助手独立成大类（2026-10-16 自「功能」拉出），排在工作台下面
-  { id: 'ai', label: 'AI 助手', icon: Bot },
-  { id: 'features', label: '功能', icon: Sparkles },
-  { id: 'extensions', label: '扩展', icon: Puzzle },
-  { id: 'account', label: '账号', icon: User },
-  { id: 'data', label: '数据与关于', icon: Database },
-  // 使用说明独立成大类（2026-10-24）：面板内联 docs/user-guide.md，解决「功能多、路径难记」
-  { id: 'guide', label: '使用说明', icon: CircleHelp },
-] as const
-
-type GroupId = (typeof GROUPS)[number]['id']
-
-/** 分区 → 大类（Record 的键类型是 SectionId，漏一个分区编译期就报错） */
-const SECTION_GROUP: Record<SectionId, GroupId> = {
-  general: 'general',
-  ball: 'general',
-  shortcut: 'general',
-  appearance: 'appearance',
-  workbench: 'workbench',
-  assistant: 'ai',
-  ai: 'ai',
-  credit: 'ai',
-  providers: 'ai',
-  suda: 'features',
-  notes: 'features',
-  clipboard: 'features',
-  online: 'features',
-  mem: 'features',
-  gif: 'features',
-  extensions: 'extensions',
-  skills: 'extensions',
-  account: 'account',
-  data: 'data',
-  sync: 'data',
-  about: 'data',
-  guide: 'guide',
-}
-
-const SECTION_LABEL: Record<string, string> = Object.fromEntries(SECTIONS.map((s) => [s.id, s.label]))
-
+// 先空白一段再出现内容。分区元数据（SECTIONS/GROUPS/SECTION_GROUP/各 label）已抽到
+// utils/settingsSections.ts 单一数据源 —— GlobalSearch 的「设置」检索结果共用同一份。
 const activeGroup = ref<GroupId>('general')
 const activeSection = ref<SectionId>('general')
 const contentRef = ref<HTMLElement | null>(null)
@@ -107,6 +41,11 @@ const contentRef = ref<HTMLElement | null>(null)
  */
 function sectionsOf(id: GroupId): readonly SectionId[] {
   return SECTIONS.filter((s) => SECTION_GROUP[s.id] === id).map((s) => s.id)
+}
+
+/** 该大类是否显示子项行：只挂一个分区（必与自身同名，如 外观/账号/使用说明/关于）时就是「没有子项」，点了即达，不再缩进重复一行 */
+function hasKids(id: GroupId): boolean {
+  return sectionsOf(id).length > 1
 }
 
 // ---- 设置项搜索 ----
@@ -238,6 +177,7 @@ const PANEL_LOADERS = {
   account: () => import('./settings/AccountPanel.vue'),
   data: () => import('./settings/DataPanel.vue'),
   guide: () => import('./settings/GuidePanel.vue'),
+  about: () => import('./settings/AboutPanel.vue'),
 } as const
 
 /** 面板加载占位：delay 0 —— 宁可闪一下占位，也不要出现空白（见 index.vue 的同类说明） */
@@ -258,6 +198,7 @@ const PANELS: Record<GroupId, ReturnType<typeof defineAsyncComponent>> = {
   account: withPanelPlaceholder(PANEL_LOADERS.account),
   data: withPanelPlaceholder(PANEL_LOADERS.data),
   guide: withPanelPlaceholder(PANEL_LOADERS.guide),
+  about: withPanelPlaceholder(PANEL_LOADERS.about),
 }
 
 /** 鼠标移到大类就先把它那份代码取下来：点下去时通常已在内存里，切大类不再等 */
@@ -331,15 +272,21 @@ onMounted(() => {
               type="button"
               class="sv-nav-item sv-nav-group"
               :class="{ active: activeGroup === g.id }"
-              :aria-expanded="activeGroup === g.id"
+              :aria-expanded="hasKids(g.id) ? activeGroup === g.id : undefined"
               @click="selectGroup(g.id)"
               @mouseenter="preloadPanel(g.id)"
             >
               <component :is="g.icon" :size="14" :stroke-width="2" />
               <span>{{ g.label }}</span>
-              <ChevronRight class="sv-nav-caret" :size="13" :stroke-width="2.5" aria-hidden="true" />
+              <ChevronRight
+                v-if="hasKids(g.id)"
+                class="sv-nav-caret"
+                :size="13"
+                :stroke-width="2.5"
+                aria-hidden="true"
+              />
             </button>
-            <div v-if="activeGroup === g.id" class="sv-nav-kids">
+            <div v-if="activeGroup === g.id && hasKids(g.id)" class="sv-nav-kids">
               <button
                 v-for="sid in sectionsOf(g.id)"
                 :key="sid"

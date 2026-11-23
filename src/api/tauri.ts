@@ -291,6 +291,8 @@ export interface AppConfig {
   wallpaper_immersive: boolean
   /** 卡片玻璃透明度（0.4–1.0，默认 1.0 = 不透明） */
   glass_opacity: number
+  /** 工作台外框圆角（默认开启）：主窗四角 12px 圆角；关闭即直角 */
+  workbench_rounded: boolean
   sidebar_toggle: boolean // 侧边栏展开/收缩功能开关（默认关闭）
   window: WindowState
   global_shortcut: string
@@ -1015,6 +1017,10 @@ export interface SearchResult {
   resources: Resource[]
   notes: Note[]
   todos: Todo[]
+  /** 提示词（命中后一键复制） */
+  snippets: Snippet[]
+  /** 剪贴板历史（命中后写回系统剪贴板） */
+  clipboard: ClipboardItem[]
 }
 
 export interface NoteTagRow {
@@ -1611,6 +1617,20 @@ export const tauriApi = {
     }),
   importNotesCancel: () => invoke<void>('import_notes_cancel'),
   searchAll: (keyword: string) => invoke<SearchResult>('search_all', { keyword }),
+  // ---- 全局搜索浮窗（label `search`：热键直达、不唤起主窗）----
+  searchWindowToggle: () => invoke<void>('search_window_toggle'),
+  searchWindowHide: () => invoke<void>('search_window_hide'),
+  /** 浮窗当前可见性（页面就绪后拉取，补建窗瞬间推丢的 shown 事件） */
+  searchWindowIsVisible: () => invoke<boolean>('search_window_is_visible'),
+  /** 打开一条搜索结果资源：程序/文件/独立窗网页就地启动（主窗不出现）；
+   *  软件内面板模式网页由后端亮主窗并派发 open-suda-web-panel */
+  searchOpenResource: (id: number) => invoke<void>('search_open_resource', { id }),
+  searchOpenNote: (id: number) => invoke<void>('search_open_note', { id }),
+  searchOpenTodo: (id: number) => invoke<void>('search_open_todo', { id }),
+  /** 打开一条设置项搜索结果：后端亮主窗并派发 open-search-settings（主窗切到对应设置分区） */
+  searchOpenSettings: (section: string) => invoke<void>('search_open_settings', { section }),
+  /** 打开一条扩展搜索结果：后端亮主窗并派发 open-search-extension（主窗按打开方式分流） */
+  searchOpenExtension: (id: string) => invoke<void>('search_open_extension', { id }),
   listTodos: () => invoke<Todo[]>('list_todos'),
   createTodo: (title: string, parentId?: number | null, createdAt?: string) =>
     invoke<Todo>('create_todo', {
@@ -2180,8 +2200,8 @@ export const tauriApi = {
   syncPairingCancel: (pairingId: string) => invoke<void>('sync_pairing_cancel', { pairingId }),
   /** 一次完整同步轮（pull → push）；应用过远端数据则后端广播 sync-applied */
   syncNow: () => invoke<SyncNowResult>('sync_now'),
-  /** 设备列表（本空间的活跃设备） */
-  syncDeviceList: () => invoke<{ devices: SyncDeviceInfo[] }>('sync_device_list'),
+  /** 设备列表（本空间的活跃设备）；limits = 生效的绑定上限（后台可按账号调整，旧服务端无此字段） */
+  syncDeviceList: () => invoke<{ devices: SyncDeviceInfo[]; limits?: { desktop: number; mini: number } }>('sync_device_list'),
   /** 撤销某台设备（主人操作，撤销后该设备需重新扫码） */
   syncRevokeDevice: (deviceId: string) => invoke<unknown>('sync_revoke_device', { deviceId }),
   /** 关闭本机同步：吊销自己的设备行 + 清本地钥匙（云端密文保留） */
