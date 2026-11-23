@@ -420,8 +420,8 @@ where
 /// 都没有，不传播的话循环会对着死通道空转完 MAX_ROUNDS 轮模型调用
 #[allow(clippy::too_many_arguments)]
 fn execute_call(
-    // 预留给 #t45 的工具上下文（如会话级作用域）；当前执行路径未用
-    _session_id: i64,
+    // 会话级作用域：M1 记忆的工作层按会话隔离，经 ToolCtx 下发给工具
+    session_id: i64,
     turn_id: &str,
     call: &ToolCallRequest,
     level: Level,
@@ -439,7 +439,7 @@ fn execute_call(
         args: call.arguments.clone(),
         level: level.as_str().to_string(),
     })?;
-    let outcome = run_tool(registry, call, open_conn, is_cancelled);
+    let outcome = run_tool(registry, call, open_conn, is_cancelled, session_id);
     log::info!(
         "[agent:{turn_id}] 工具 {} {}",
         call.name,
@@ -461,6 +461,7 @@ fn run_tool(
     call: &ToolCallRequest,
     open_conn: &dyn Fn() -> std::result::Result<rusqlite::Connection, String>,
     is_cancelled: &dyn Fn() -> bool,
+    session_id: i64,
 ) -> ToolOutcome {
     let tool = match registry.get(&call.name) {
         Some(t) => t,
@@ -486,8 +487,14 @@ fn run_tool(
         }
     };
     // 循环跨 await 不能持 DbState 锁：工具执行用调用方注入的短连接工厂
+    // session_id 一并注入：记忆的工作层按会话隔离（M1）。
+    // 先落成 String 再借用——直接在 match 分支里 to_string() 会变成临时值逃逸。
+    let sid = session_id.to_string();
     match open_conn() {
-        Ok(conn) => tool.execute(&args, ToolCtx::new(&conn).with_cancel(is_cancelled)),
+        Ok(conn) => tool.execute(
+            &args,
+            ToolCtx::new(&conn).with_cancel(is_cancelled).with_session(&sid),
+        ),
         Err(e) => ToolOutcome::err(format!("打开本地数据库失败：{e}"), String::new()),
     }
 }

@@ -3,6 +3,7 @@ import { computed, onBeforeUnmount, onMounted, ref, shallowRef } from 'vue'
 import { listen, type UnlistenFn } from '@tauri-apps/api/event'
 import { Download, RotateCcw, X } from 'lucide-vue-next'
 import { isTauri, type MarketDownloadProgress, type UpdateInfo, tauriApi } from '../api/tauri'
+import { IS_MAC } from '../utils/platform'
 
 const visible = ref(false)
 const info = ref<UpdateInfo | null>(null)
@@ -66,6 +67,17 @@ async function onUpdateNow() {
   if (!info.value || busy.value || phase.value !== 'available') return
   busy.value = true
   error.value = ''
+  if (IS_MAC) {
+    try {
+      await tauriApi.openExternal('https://github.com/dckxx/x-hub/releases')
+      close()
+    } catch (e) {
+      error.value = `无法打开发布页：${String(e)}`
+    } finally {
+      busy.value = false
+    }
+    return
+  }
   phase.value = 'downloading'
   progress.value = { received: 0, total: info.value.size || null }
   try {
@@ -149,7 +161,7 @@ onBeforeUnmount(() => unlisteners.forEach((u) => u()))
               <button class="ghost-btn" type="button" @click="onSnooze">稍后再提示</button>
               <button class="pill-btn" type="button" :disabled="busy" @click="onUpdateNow">
                 <Download :size="14" :stroke-width="2" />
-                立即更新
+                {{ IS_MAC ? '手动下载' : '立即更新' }}
               </button>
             </footer>
           </template>

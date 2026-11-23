@@ -740,7 +740,87 @@ fn migrate(conn: &Connection) -> Result<()> {
     )?;
 
     migrate_sync(conn)?;
+    migrate_memory(conn)?;
 
+    Ok(())
+}
+
+/// 记忆系统数据层（M1，源自 ClawclAI v8→v9 迁移，按 Tauri 底座改造）。
+///
+/// 与 ClawclAI 原表的三处差异（理由见 M1 设计 §2）：
+/// - `semantic_memory.embedding` 从 TEXT(JSON) 改为 **BLOB**（f32 小端），并拆出
+///   `embedding_model` / `embedding_dim` / `embedding_status`。原仓用 `backend:model:dim`
+///   字符串 key 防止不同模型的向量混比，底座用显式列表达：余弦检索只取
+///   `status='ready' AND embedding_model=? AND embedding_dim=?` 的行。
+/// - 新增 `embedding_job` 队列表：`save_memory` 同步落 pending 行，后台 worker 消费——
+///   把 ClawclAI `jobs/embedding-service.ts` 的语义落到 DB，进程重启不丢任务。
+/// - 时间列沿用底座惯例（TEXT，`repo::now()` 的纳秒 UTC，字典序即时间序）。
+fn migrate_memory(conn: &Connection) -> Result<()> {
+    conn.execute_batch(
+        "
+        CREATE TABLE IF NOT EXISTS working_memory (
+            id            TEXT PRIMARY KEY,
+            session_id    TEXT NOT NULL,
+            content       TEXT NOT NULL,
+            metadata      TEXT NOT NULL DEFAULT '{}',
+            importance    REAL NOT NULL DEFAULT 0.5,
+            created_at    TEXT NOT NULL,
+            last_accessed TEXT NOT NULL,
+            access_count  INTEGER NOT NULL DEFAULT 0
+        );
+        CREATE INDEX IF NOT EXISTS idx_working_memory_session    ON working_memory(session_id);
+        CREATE INDEX IF NOT EXISTS idx_working_memory_importance ON working_memory(importance DESC);
+
+        CREATE TABLE IF NOT EXISTS episodic_memory (
+            id          TEXT PRIMARY KEY,
+            thread_id   TEXT,
+            summary     TEXT NOT NULL,
+            key_facts   TEXT NOT NULL DEFAULT '[]',
+            topics      TEXT NOT NULL DEFAULT '[]',
+            importance  REAL NOT NULL DEFAULT 0.5,
+            created_at  TEXT NOT NULL,
+            expires_at  TEXT
+        );
+        CREATE INDEX IF NOT EXISTS idx_episodic_importance ON episodic_memory(importance DESC);
+        CREATE INDEX IF NOT EXISTS idx_episodic_thread     ON episodic_memory(thread_id);
+
+        CREATE TABLE IF NOT EXISTS semantic_memory (
+            id               TEXT PRIMARY KEY,
+            content          TEXT NOT NULL,
+            embedding        BLOB,
+            embedding_model  TEXT,
+            embedding_dim    INTEGER,
+            embedding_status TEXT NOT NULL DEFAULT 'pending',
+            metadata         TEXT NOT NULL DEFAULT '{}',
+            importance       REAL NOT NULL DEFAULT 0.5,
+            created_at       TEXT NOT NULL,
+            last_accessed    TEXT NOT NULL,
+            access_count     INTEGER NOT NULL DEFAULT 0
+        );
+        CREATE INDEX IF NOT EXISTS idx_semantic_importance ON semantic_memory(importance DESC);
+        -- 检索主路径：先按 (status, model, dim) 缩小到「可与本查询向量相比」的集合
+        CREATE INDEX IF NOT EXISTS idx_semantic_embedded
+            ON semantic_memory(embedding_status, embedding_model, embedding_dim);
+
+        CREATE TABLE IF NOT EXISTS user_profile (
+            key        TEXT PRIMARY KEY,
+            value      TEXT NOT NULL,
+            confidence REAL NOT NULL DEFAULT 0.5,
+            source     TEXT NOT NULL DEFAULT 'inferred',
+            updated_at TEXT NOT NULL
+        );
+
+        CREATE TABLE IF NOT EXISTS embedding_job (
+            id         TEXT PRIMARY KEY,
+            memory_id  TEXT NOT NULL UNIQUE,
+            content    TEXT NOT NULL,
+            created_at TEXT NOT NULL,
+            attempts   INTEGER NOT NULL DEFAULT 0,
+            last_error TEXT
+        );
+        CREATE INDEX IF NOT EXISTS idx_embedding_job_created ON embedding_job(created_at);
+        ",
+    )?;
     Ok(())
 }
 

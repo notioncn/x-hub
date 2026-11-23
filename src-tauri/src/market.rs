@@ -20,7 +20,7 @@ use std::cmp::Ordering;
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
-use tauri::Emitter;
+use tauri::{Emitter, Manager};
 
 /// 市场清单里的一条扩展（v2：远端清单格式，向后兼容原字段）。
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -179,6 +179,7 @@ pub fn get_market_registry() -> Result<MarketStatus, String> {
 
 /// 一次性拉取 URL 内容（字节），非 2xx 视为失败。
 async fn fetch_bytes(client: &reqwest::Client, url: &str) -> Result<Vec<u8>, String> {
+    crate::net::ensure_url_allowed(url)?;
     let resp = client
         .get(url)
         .send()
@@ -326,6 +327,147 @@ fn extract_zip_from_reader<R: std::io::Read + std::io::Seek>(
     Ok(())
 }
 
+/// 从应用资源安装第一方扩展；只读取本地文件，不经过市场或网络。
+pub fn install_bundled_extensions(app: &tauri::AppHandle) -> Result<usize, String> {
+    let source = app
+        .path()
+        .resource_dir()
+        .map_err(|e| format!("解析预置扩展资源目录失败: {e}"))?
+        .join("bundled-extensions");
+    let root = extensions_root(app)?;
+    install_bundled_from_dir(&source, &root)
+}
+
+/// 预置扩展 ID 必须是单个安全路径组件，首字符不得为点号或路径分隔符。
+fn valid_bundled_extension_id(id: &str) -> bool {
+    let mut chars = id.chars();
+    chars
+        .next()
+        .map(|c| c.is_ascii_alphanumeric())
+        .unwrap_or(false)
+        && chars.all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-'))
+}
+
+fn ensure_real_directory(path: &Path) -> Result<(), String> {
+    match std::fs::symlink_metadata(path) {
+        Ok(metadata) if metadata.is_dir() && !metadata.file_type().is_symlink() => Ok(()),
+        Ok(_) => Err(format!("预置扩展目录不是普通目录: {}", path.display())),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            std::fs::create_dir_all(path).map_err(|e| e.to_string())
+        }
+        Err(e) => Err(e.to_string()),
+    }
+}
+
+/// 预置资源也属于代码包：复制时拒绝符号链接，避免把链接目标带到扩展目录之外。
+fn copy_bundled_dir(source: &Path, dest: &Path) -> Result<(), String> {
+    let metadata = std::fs::symlink_metadata(source).map_err(|e| e.to_string())?;
+    if !metadata.is_dir() || metadata.file_type().is_symlink() {
+        return Err(format!("预置扩展不是普通目录: {}", source.display()));
+    }
+    std::fs::create_dir_all(dest).map_err(|e| e.to_string())?;
+    for entry in std::fs::read_dir(source).map_err(|e| e.to_string())? {
+        let entry = entry.map_err(|e| e.to_string())?;
+        let source_path = entry.path();
+        let dest_path = dest.join(entry.file_name());
+        let metadata = std::fs::symlink_metadata(&source_path).map_err(|e| e.to_string())?;
+        if metadata.file_type().is_symlink() {
+            return Err(format!("预置扩展不允许符号链接: {}", source_path.display()));
+        }
+        if metadata.is_dir() {
+            copy_bundled_dir(&source_path, &dest_path)?;
+        } else if metadata.is_file() {
+            std::fs::copy(&source_path, &dest_path).map_err(|e| e.to_string())?;
+        } else {
+            return Err(format!("预置扩展包含非常规文件: {}", source_path.display()));
+        }
+    }
+    Ok(())
+}
+
+/// 安装资源目录下的扩展；已安装时只有内置版本严格更新才替换。
+fn install_bundled_from_dir(source: &Path, extensions_root: &Path) -> Result<usize, String> {
+    let source_metadata = match std::fs::symlink_metadata(source) {
+        Ok(metadata) => metadata,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(0),
+        Err(e) => return Err(e.to_string()),
+    };
+    if !source_metadata.is_dir() || source_metadata.file_type().is_symlink() {
+        return Err(format!("预置扩展资源不是普通目录: {}", source.display()));
+    }
+
+    let mut installed = 0;
+    for entry in std::fs::read_dir(source).map_err(|e| e.to_string())? {
+        let entry = entry.map_err(|e| e.to_string())?;
+        let source_dir = entry.path();
+        let metadata = std::fs::symlink_metadata(&source_dir).map_err(|e| e.to_string())?;
+        if metadata.file_type().is_symlink() {
+            return Err(format!("预置扩展不允许符号链接: {}", source_dir.display()));
+        }
+        if !metadata.is_dir() {
+            continue;
+        }
+
+        let new_manifest = read_manifest(&source_dir)?;
+        let id = new_manifest.id.clone();
+        if !valid_bundled_extension_id(&id) {
+            return Err(format!("预置扩展 manifest.id 非法: {id}"));
+        }
+        ensure_real_directory(extensions_root)?;
+        let dest = extensions_root.join(&id);
+        let old_manifest = match std::fs::symlink_metadata(&dest) {
+            Ok(metadata) if metadata.is_dir() && !metadata.file_type().is_symlink() => {
+                let manifest = read_manifest(&dest)?;
+                if manifest.id != id {
+                    return Err(format!("预置扩展 {id} 与已安装目录的 manifest.id 不一致"));
+                }
+                Some(manifest)
+            }
+            Ok(_) => return Err(format!("预置扩展安装目标不是普通目录: {}", dest.display())),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+            Err(e) => return Err(e.to_string()),
+        };
+        if old_manifest
+            .as_ref()
+            .map(|old| version_cmp(&new_manifest.version, &old.version) != Ordering::Greater)
+            .unwrap_or(false)
+        {
+            continue;
+        }
+
+        let staging_root = extensions_root.join(".tmp-bundled");
+        ensure_real_directory(&staging_root)?;
+        let staging = staging_root.join(&id);
+        if std::fs::symlink_metadata(&staging).is_ok() {
+            let metadata = std::fs::symlink_metadata(&staging).map_err(|e| e.to_string())?;
+            if !metadata.is_dir() || metadata.file_type().is_symlink() {
+                return Err(format!("预置扩展暂存目标不是普通目录: {}", staging.display()));
+            }
+            std::fs::remove_dir_all(&staging).map_err(|e| e.to_string())?;
+        }
+
+        let result = (|| {
+            copy_bundled_dir(&source_dir, &staging)?;
+            if old_manifest.is_some() {
+                ensure_real_directory(&extensions_root.join(".backup"))?;
+            }
+            let nonce = SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0);
+            let backup = extensions_root
+                .join(".backup")
+                .join(format!("bundled-{id}-{nonce}"));
+            replace_extension_dir(&dest, &staging, &backup)
+        })();
+        let _ = std::fs::remove_dir_all(&staging_root);
+        result?;
+        installed += 1;
+        log::info!("第一方预置扩展已安装或更新: {id} v{}", new_manifest.version);
+    }
+    Ok(installed)
+}
+
 /// 定位解包目录中 manifest.json 所在目录（根或一层子目录）
 fn find_manifest_dir(dir: &Path) -> Result<PathBuf, String> {
     if dir.join("manifest.json").is_file() {
@@ -374,6 +516,7 @@ async fn download_with_progress(
     app: &tauri::AppHandle,
     ext: &MarketExtension,
 ) -> Result<Vec<u8>, String> {
+    crate::net::ensure_url_allowed(&ext.download_url)?;
     let resp = reqwest::get(&ext.download_url)
         .await
         .map_err(|e| format!("下载失败: {e}"))?;
@@ -429,6 +572,7 @@ pub(crate) fn install_mid() -> Option<String> {
 
 /// 上报一次安装：POST {id, mid}，成功时解析服务端的 `counted`（true = 新建了计数行）。
 async fn report_install_once(url: &str, ext_id: &str, mid: &str) -> Result<bool, String> {
+    crate::net::ensure_url_allowed(url)?;
     let client = crate::net::direct()
         .timeout(std::time::Duration::from_secs(10))
         .build()
@@ -702,10 +846,10 @@ pub fn version_cmp(a: &str, b: &str) -> Ordering {
     }
 }
 
-/// 原子替换扩展目录：备份旧目录 → 新内容就位 → 从备份恢复用户点文件。
+/// 原子替换扩展目录：备份旧目录 → 新内容就位 → 恢复用户点文件与 `.data/`。
 /// 任何一步失败即回滚（删新内容、还原旧目录），成功则清理备份。
 /// - `dest`：`extensions/<id>`（已存在）
-/// - `content`：新版本内容（已组装在 `extensions/.tmp-update/<id>`）
+/// - `content`：新版本内容（已组装在扩展根下的隐藏暂存目录）
 /// - `backup`：备份目标（`extensions/.backup/<id>-<ts>`）
 pub fn replace_extension_dir(dest: &Path, content: &Path, backup: &Path) -> Result<(), String> {
     // 1) 备份旧目录
@@ -720,19 +864,51 @@ pub fn replace_extension_dir(dest: &Path, content: &Path, backup: &Path) -> Resu
         let _ = std::fs::rename(backup, dest); // 回滚：还原旧目录
         return Err(format!("替换新版本失败: {e}"));
     }
-    // 3) 从备份恢复用户点文件到新目录
-    for pf in EXT_DOTFILES {
-        let sp = backup.join(pf);
-        if sp.is_file() {
-            if let Err(e) = std::fs::copy(&sp, &dest.join(pf)) {
-                // 回滚整棵：删新内容，还原旧目录
-                let _ = std::fs::remove_dir_all(dest);
-                let _ = std::fs::rename(backup, dest);
-                return Err(format!("恢复 {pf} 失败: {e}"));
+
+    let preserved = (|| -> Result<(), String> {
+        // 3) 用户点文件复制回新目录；旧文件在回滚前始终留在备份中。
+        for pf in EXT_DOTFILES {
+            let source = backup.join(pf);
+            if source.is_file() {
+                std::fs::copy(&source, &dest.join(pf))
+                    .map_err(|e| format!("恢复 {pf} 失败: {e}"))?;
             }
         }
+
+        // 4) `.data/` 是用户数据而非扩展代码。最后移动它，移动后不再执行可能失败的步骤。
+        let source = backup.join(".data");
+        match std::fs::symlink_metadata(&source) {
+            Ok(metadata) => {
+                if !metadata.is_dir() || metadata.file_type().is_symlink() {
+                    return Err("恢复 .data 失败：旧数据路径不是普通目录".to_string());
+                }
+                let target = dest.join(".data");
+                match std::fs::symlink_metadata(&target) {
+                    Ok(metadata) => {
+                        if metadata.is_dir() && !metadata.file_type().is_symlink() {
+                            std::fs::remove_dir_all(&target)
+                        } else {
+                            std::fs::remove_file(&target)
+                        }
+                        .map_err(|e| format!("清理新版本自带 .data 失败: {e}"))?;
+                    }
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                    Err(e) => return Err(format!("检查新版本 .data 失败: {e}")),
+                }
+                std::fs::rename(&source, &target).map_err(|e| format!("恢复 .data 失败: {e}"))?;
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => return Err(format!("检查旧版本 .data 失败: {e}")),
+        }
+        Ok(())
+    })();
+    if let Err(e) = preserved {
+        let _ = std::fs::remove_dir_all(dest);
+        let _ = std::fs::rename(backup, dest);
+        return Err(e);
     }
-    // 4) 成功：清理备份
+
+    // 5) 成功：清理备份
     if backup.exists() {
         let _ = std::fs::remove_dir_all(backup);
     }
@@ -1069,5 +1245,178 @@ mod tests {
         // 非标准 semver 回退逐节数字
         assert_eq!(version_cmp("1.2", "1.10"), Ordering::Less);
         assert_eq!(version_cmp("2", "1.9"), Ordering::Greater);
+    }
+
+    fn write_bundled_extension(
+        source: &Path,
+        directory: &str,
+        id: &str,
+        version: &str,
+        code: &str,
+    ) -> PathBuf {
+        let dir = source.join(directory);
+        std::fs::create_dir_all(&dir).unwrap();
+        let manifest = serde_json::json!({ "id": id, "name": "Bundled", "version": version });
+        std::fs::write(dir.join("manifest.json"), manifest.to_string()).unwrap();
+        std::fs::write(dir.join("index.html"), code).unwrap();
+        dir
+    }
+
+    #[test]
+    fn bundled_install_fresh_extension_without_network() {
+        let tmp = tempfile::tempdir().unwrap();
+        let source = tmp.path().join("resources");
+        let root = tmp.path().join("extensions");
+        assert_eq!(install_bundled_from_dir(&source, &root).unwrap(), 0);
+
+        write_bundled_extension(&source, "demo", "com.example.demo", "1.0.0", "bundled");
+        std::fs::write(source.join(".gitkeep"), "").unwrap();
+        assert_eq!(install_bundled_from_dir(&source, &root).unwrap(), 1);
+        assert_eq!(
+            std::fs::read_to_string(root.join("com.example.demo/index.html")).unwrap(),
+            "bundled"
+        );
+        assert!(!root.join(".tmp-bundled").exists());
+    }
+
+    #[test]
+    fn bundled_install_only_upgrades_to_strictly_newer_version() {
+        let tmp = tempfile::tempdir().unwrap();
+        let source = tmp.path().join("resources");
+        let root = tmp.path().join("extensions");
+        write_bundled_extension(&source, "demo", "com.example.demo", "1.0.0", "old");
+        assert_eq!(install_bundled_from_dir(&source, &root).unwrap(), 1);
+
+        write_bundled_extension(&source, "demo", "com.example.demo", "1.0.0", "same-version");
+        assert_eq!(install_bundled_from_dir(&source, &root).unwrap(), 0);
+        write_bundled_extension(&source, "demo", "com.example.demo", "0.9.0", "downgrade");
+        assert_eq!(install_bundled_from_dir(&source, &root).unwrap(), 0);
+        assert_eq!(
+            std::fs::read_to_string(root.join("com.example.demo/index.html")).unwrap(),
+            "old"
+        );
+
+        write_bundled_extension(&source, "demo", "com.example.demo", "1.0.1", "new");
+        assert_eq!(install_bundled_from_dir(&source, &root).unwrap(), 1);
+        assert_eq!(
+            std::fs::read_to_string(root.join("com.example.demo/index.html")).unwrap(),
+            "new"
+        );
+    }
+
+    #[test]
+    fn bundled_upgrade_preserves_private_state_and_data() {
+        let tmp = tempfile::tempdir().unwrap();
+        let source = tmp.path().join("resources");
+        let root = tmp.path().join("extensions");
+        write_bundled_extension(&source, "demo", "com.example.demo", "1.0.0", "old");
+        assert_eq!(install_bundled_from_dir(&source, &root).unwrap(), 1);
+
+        let dest = root.join("com.example.demo");
+        std::fs::create_dir_all(dest.join(".data/nested")).unwrap();
+        std::fs::write(dest.join(".data/nested/user.json"), "user-data").unwrap();
+        for file in EXT_DOTFILES {
+            std::fs::write(dest.join(file), format!("user-{file}")).unwrap();
+        }
+
+        let bundled = write_bundled_extension(&source, "demo", "com.example.demo", "2.0.0", "new");
+        std::fs::create_dir_all(bundled.join(".data")).unwrap();
+        std::fs::write(bundled.join(".data/default.json"), "package-data").unwrap();
+        for file in EXT_DOTFILES {
+            std::fs::write(bundled.join(file), "package-default").unwrap();
+        }
+        assert_eq!(install_bundled_from_dir(&source, &root).unwrap(), 1);
+
+        assert_eq!(std::fs::read_to_string(dest.join("index.html")).unwrap(), "new");
+        assert_eq!(
+            std::fs::read_to_string(dest.join(".data/nested/user.json")).unwrap(),
+            "user-data"
+        );
+        assert!(!dest.join(".data/default.json").exists());
+        for file in EXT_DOTFILES {
+            assert_eq!(
+                std::fs::read_to_string(dest.join(file)).unwrap(),
+                format!("user-{file}")
+            );
+        }
+    }
+
+    #[test]
+    fn bundled_install_rejects_unsafe_manifest_ids() {
+        assert!(valid_bundled_extension_id("com.example.demo"));
+        assert!(valid_bundled_extension_id("first-party_01-test"));
+        for id in ["", ".hidden", "../escape", "bad/id", "bad\\id", "扩展.demo"] {
+            assert!(!valid_bundled_extension_id(id), "{id}");
+        }
+
+        let tmp = tempfile::tempdir().unwrap();
+        let source = tmp.path().join("resources");
+        let root = tmp.path().join("extensions");
+        write_bundled_extension(&source, "bad", "../escape", "1.0.0", "bad");
+        assert!(install_bundled_from_dir(&source, &root).is_err());
+        assert!(!tmp.path().join("escape").exists());
+        assert!(!root.exists());
+    }
+
+    #[test]
+    fn bundled_upgrade_rejects_installed_manifest_id_mismatch() {
+        let tmp = tempfile::tempdir().unwrap();
+        let source = tmp.path().join("resources");
+        let root = tmp.path().join("extensions");
+        write_bundled_extension(&source, "demo", "com.example.demo", "1.0.0", "old");
+        assert_eq!(install_bundled_from_dir(&source, &root).unwrap(), 1);
+
+        let dest = root.join("com.example.demo");
+        let wrong = serde_json::json!({ "id": "com.example.other", "name": "Other", "version": "1.0.0" });
+        std::fs::write(dest.join("manifest.json"), wrong.to_string()).unwrap();
+        write_bundled_extension(&source, "demo", "com.example.demo", "2.0.0", "new");
+        let error = install_bundled_from_dir(&source, &root).unwrap_err();
+        assert!(error.contains("不一致"), "{error}");
+        assert_eq!(std::fs::read_to_string(dest.join("index.html")).unwrap(), "old");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn bundled_upgrade_rejects_symlink_destination_and_staging() {
+        use std::os::unix::fs::symlink;
+
+        let tmp = tempfile::tempdir().unwrap();
+        let source = tmp.path().join("resources");
+        let root = tmp.path().join("extensions");
+        std::fs::create_dir_all(&root).unwrap();
+        let outside = tmp.path().join("outside");
+        std::fs::create_dir_all(&outside).unwrap();
+        std::fs::write(outside.join("marker"), "unchanged").unwrap();
+        symlink(&outside, root.join("com.example.demo")).unwrap();
+        write_bundled_extension(&source, "demo", "com.example.demo", "1.0.0", "new");
+        assert!(install_bundled_from_dir(&source, &root).is_err());
+        assert_eq!(std::fs::read_to_string(outside.join("marker")).unwrap(), "unchanged");
+        assert!(!outside.join("manifest.json").exists());
+
+        std::fs::remove_file(root.join("com.example.demo")).unwrap();
+        write_bundled_extension(&source, "demo", "com.example.demo", "1.0.0", "old");
+        assert_eq!(install_bundled_from_dir(&source, &root).unwrap(), 1);
+        write_bundled_extension(&source, "demo", "com.example.demo", "2.0.0", "new");
+        std::fs::create_dir_all(root.join(".tmp-bundled")).unwrap();
+        symlink(&outside, root.join(".tmp-bundled/com.example.demo")).unwrap();
+        assert!(install_bundled_from_dir(&source, &root).is_err());
+        assert_eq!(std::fs::read_to_string(outside.join("marker")).unwrap(), "unchanged");
+        assert!(!outside.join("index.html").exists());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn bundled_install_rejects_symlink_resource() {
+        use std::os::unix::fs::symlink;
+
+        let tmp = tempfile::tempdir().unwrap();
+        let source = tmp.path().join("resources");
+        let root = tmp.path().join("extensions");
+        let outside = tmp.path().join("outside");
+        write_bundled_extension(tmp.path(), "outside", "com.example.demo", "1.0.0", "code");
+        std::fs::create_dir_all(&source).unwrap();
+        symlink(&outside, source.join("demo")).unwrap();
+        assert!(install_bundled_from_dir(&source, &root).is_err());
+        assert!(!root.join("com.example.demo").exists());
     }
 }

@@ -17,6 +17,7 @@ mod credentials;
 mod countdown_ticker;
 mod countdown_window;
 mod db;
+mod embedding;
 mod extension;
 mod ext_protocol;
 mod export_render;
@@ -130,7 +131,7 @@ fn init_database() -> Result<Connection, Box<dyn std::error::Error>> {
     Ok(conn)
 }
 
-/// 应用待恢复的数据：将 restore.db / restore_icons 替换为正式数据
+/// 应用待恢复的数据：将 restore.db / restore_icons / restore_extensions 替换为正式数据
 fn apply_pending_restore(app_data: &std::path::Path) {
     let flag = app_data.join(".restore_pending");
     if !flag.exists() {
@@ -150,8 +151,81 @@ fn apply_pending_restore(app_data: &std::path::Path) {
         let _ = std::fs::remove_dir_all(app_data.join("icons"));
         let _ = std::fs::rename(&restore_icons, app_data.join("icons"));
     }
+    let restore_extensions = app_data.join("restore_extensions");
+    if is_real_directory(&restore_extensions) {
+        apply_pending_extension_restore(app_data, &restore_extensions);
+    }
+    let _ = std::fs::remove_dir_all(&restore_extensions);
     let _ = std::fs::remove_file(&flag);
     log::info!("已应用待恢复的数据");
+}
+
+fn is_real_directory(path: &std::path::Path) -> bool {
+    std::fs::symlink_metadata(path)
+        .map(|m| m.is_dir() && !m.file_type().is_symlink())
+        .unwrap_or(false)
+}
+
+fn is_pending_regular_file(path: &std::path::Path) -> bool {
+    std::fs::symlink_metadata(path)
+        .map(|m| m.file_type().is_file())
+        .unwrap_or(false)
+}
+
+/// 同一数据根内 rename 原子替换；Windows 先移除目标文件/链接，不跟随其指向。
+fn replace_pending_file(source: &std::path::Path, dest: &std::path::Path) -> std::io::Result<()> {
+    #[cfg(target_os = "windows")]
+    if std::fs::symlink_metadata(dest).is_ok() {
+        std::fs::remove_file(dest)?;
+    }
+    std::fs::rename(source, dest)
+}
+
+fn apply_pending_extension_restore(app_data: &std::path::Path, staging: &std::path::Path) {
+    let root = app_data.join("extensions");
+    let shared = staging.join(".shared-storage.json");
+    if is_pending_regular_file(&shared) {
+        if !root.exists() {
+            let _ = std::fs::create_dir_all(&root);
+        }
+        if is_real_directory(&root) {
+            if let Err(e) = replace_pending_file(&shared, &root.join(".shared-storage.json")) {
+                log::warn!("恢复扩展共享存储失败: {e}");
+            }
+        }
+    }
+
+    let Ok(entries) = std::fs::read_dir(staging) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let Ok(file_type) = entry.file_type() else {
+            continue;
+        };
+        if !file_type.is_dir() || file_type.is_symlink() {
+            continue;
+        }
+        let Ok(id) = entry.file_name().into_string() else {
+            continue;
+        };
+        if !commands::is_valid_extension_dir_name(&id) {
+            continue;
+        }
+        // 备份不含代码：只给仍安装的扩展恢复状态，绝不凭空预置扩展目录。
+        let target_dir = root.join(&id);
+        if !is_real_directory(&target_dir) {
+            continue;
+        }
+        for name in commands::EXTENSION_STATE_FILES {
+            let source = entry.path().join(name);
+            if !is_pending_regular_file(&source) {
+                continue;
+            }
+            if let Err(e) = replace_pending_file(&source, &target_dir.join(name)) {
+                log::warn!("恢复扩展 {id} 的 {name} 失败: {e}");
+            }
+        }
+    }
 }
 
 /// 一次性迁移旧目录（com.workbench.desktop）数据到新目录（x-hub）
@@ -543,6 +617,89 @@ mod tests {
     use super::*;
 
     #[test]
+    fn pending_restore_preserves_extension_code_and_data() {
+        let dir = tempfile::tempdir().unwrap();
+        let app_data = dir.path();
+        let ext = app_data.join("extensions/com.demo");
+        std::fs::create_dir_all(ext.join(".data")).unwrap();
+        std::fs::create_dir_all(ext.join("node_modules/pkg")).unwrap();
+        std::fs::write(ext.join("manifest.json"), "original-manifest").unwrap();
+        std::fs::write(ext.join("index.js"), "original-code").unwrap();
+        std::fs::write(ext.join(".data/private.db"), "original-data").unwrap();
+        std::fs::write(ext.join("node_modules/pkg/index.js"), "original-dependency").unwrap();
+        std::fs::write(app_data.join("extensions/.shared-storage.json"), "old-shared").unwrap();
+        for name in commands::EXTENSION_STATE_FILES {
+            std::fs::write(ext.join(name), format!("old-{name}")).unwrap();
+        }
+
+        #[cfg(unix)]
+        let outside = dir.path().join("outside.txt");
+        #[cfg(unix)]
+        {
+            std::fs::write(&outside, "untouched").unwrap();
+            std::fs::remove_file(ext.join(".permissions.json")).unwrap();
+            std::os::unix::fs::symlink(&outside, ext.join(".permissions.json")).unwrap();
+        }
+
+        let staging = app_data.join("restore_extensions");
+        std::fs::create_dir_all(staging.join("com.demo")).unwrap();
+        std::fs::create_dir_all(staging.join("missing.extension")).unwrap();
+        std::fs::write(staging.join(".shared-storage.json"), "new-shared").unwrap();
+        for name in commands::EXTENSION_STATE_FILES {
+            std::fs::write(staging.join("com.demo").join(name), format!("new-{name}"))
+                .unwrap();
+        }
+        std::fs::write(staging.join("com.demo/manifest.json"), "replacement-code").unwrap();
+        std::fs::write(
+            staging.join("missing.extension/.storage.json"),
+            "do-not-provision",
+        )
+        .unwrap();
+        std::fs::write(app_data.join("app.db"), "old-db").unwrap();
+        std::fs::write(app_data.join("app.db-wal"), "old-wal").unwrap();
+        std::fs::write(app_data.join("app.db-shm"), "old-shm").unwrap();
+        std::fs::write(app_data.join("restore.db"), "new-db").unwrap();
+        std::fs::write(app_data.join(".restore_pending"), "1").unwrap();
+
+        apply_pending_restore(app_data);
+
+        assert_eq!(std::fs::read_to_string(app_data.join("app.db")).unwrap(), "new-db");
+        assert!(!app_data.join("app.db-wal").exists());
+        assert!(!app_data.join("app.db-shm").exists());
+        assert_eq!(
+            std::fs::read_to_string(app_data.join("extensions/.shared-storage.json")).unwrap(),
+            "new-shared"
+        );
+        for name in commands::EXTENSION_STATE_FILES {
+            assert_eq!(
+                std::fs::read_to_string(ext.join(name)).unwrap(),
+                format!("new-{name}")
+            );
+        }
+        assert_eq!(
+            std::fs::read_to_string(ext.join("manifest.json")).unwrap(),
+            "original-manifest"
+        );
+        assert_eq!(
+            std::fs::read_to_string(ext.join("index.js")).unwrap(),
+            "original-code"
+        );
+        assert_eq!(
+            std::fs::read_to_string(ext.join(".data/private.db")).unwrap(),
+            "original-data"
+        );
+        assert_eq!(
+            std::fs::read_to_string(ext.join("node_modules/pkg/index.js")).unwrap(),
+            "original-dependency"
+        );
+        assert!(!app_data.join("extensions/missing.extension").exists());
+        assert!(!staging.exists());
+        assert!(!app_data.join(".restore_pending").exists());
+        #[cfg(unix)]
+        assert_eq!(std::fs::read_to_string(outside).unwrap(), "untouched");
+    }
+
+    #[test]
     fn rects_intersect_covers_overlap_and_miss() {
         // 完全包含
         assert!(physical_rects_intersect(0, 0, 1400, 900, -100, -100, 3000, 2000));
@@ -750,8 +907,19 @@ pub fn run() {
             app.manage(service::ServiceState::default());
             // 开发扩展目录映射（「我的扩展」登记；扩展协议与扫描按它解析源码目录）
             app.manage(ext_protocol::DevExtensionDirs::default());
+            // 待恢复状态已在 init_database() 中应用；之后再离线安装或严格升级第一方扩展。
+            match market::install_bundled_extensions(app.handle()) {
+                Ok(0) => {}
+                Ok(count) => log::info!("第一方扩展预置完成: {count} 个安装或更新"),
+                Err(e) => log::warn!("第一方扩展预置失败（不阻断启动）: {e}"),
+            }
             // 本机源码目录重放：资产作用域放行不落盘，重启必须按配置重新放行
             extension::apply_dev_extensions(app.handle());
+
+            // embedding 后台 worker（M1 记忆地基）：消费 embedding_job 队列把语义记忆向量化。
+            // 放在 DbState manage 之后——worker 每轮都要锁连接读写；未配置 embedding 模型时
+            // 它只空转 sleep，不发任何网络请求，所以启动它没有隐私与流量代价。
+            embedding::spawn_worker(app.handle().clone());
 
             // 速记改造启动维护（幂等、轻量）：按保留天数清回收站 + 存量笔记补建双链索引。
             // 延后 15s：避开启动期 DB 锁争抢（与图标清扫同节奏）。
@@ -779,7 +947,9 @@ pub fn run() {
             // 账号会话启动校验（异步，不阻塞窗口创建）：token 失效则静默清理
             let account_handle = app.handle().clone();
             tauri::async_runtime::spawn(async move {
-                account::verify_session_on_startup(&account_handle).await;
+                if crate::config::load().online_enabled {
+                    account::verify_session_on_startup(&account_handle).await;
+                }
             });
 
             // 云同步自动推送与定时对账（协议 §6.4 档 0）：
@@ -806,7 +976,7 @@ pub fn run() {
                             pending
                         };
                         let force = since_forced.elapsed() >= std::time::Duration::from_secs(300);
-                        if has_pending || force {
+                        if (has_pending || force) && crate::config::load().online_enabled {
                             if force {
                                 since_forced = std::time::Instant::now();
                             }
@@ -827,6 +997,9 @@ pub fn run() {
             {
                 tauri::async_runtime::spawn(async move {
                     tokio::time::sleep(std::time::Duration::from_secs(8)).await;
+                    if !crate::config::load().online_enabled {
+                        return;
+                    }
                     match crate::commands::sync_platform_models().await {
                         Ok(Some(_)) => {}
                         Ok(None) => {}
@@ -1075,6 +1248,9 @@ pub fn run() {
                             // 未开启云同步时是空操作
                             let h = app_handle.clone();
                             tauri::async_runtime::spawn(async move {
+                                if !crate::config::load().online_enabled {
+                                    return;
+                                }
                                 let state = h.state::<DbState>();
                                 let _ = crate::sync::commands::sync_auto(h.clone(), state).await;
                             });
@@ -1151,7 +1327,7 @@ pub fn run() {
                     loop {
                         {
                             let cfg = crate::config::load();
-                            if cfg.auto_update_enabled {
+                            if cfg.online_enabled && cfg.auto_update_enabled {
                                 let _ = updater::check_for_update(handle.clone(), None).await;
                             }
                         }
@@ -1354,6 +1530,11 @@ pub fn run() {
             commands::ai_transform_note,
             commands::get_chat_models,
             commands::save_chat_models,
+            commands::get_embedding_model,
+            commands::save_embedding_model,
+            commands::list_memories,
+            commands::delete_memory,
+            commands::clear_memories,
             commands::fetch_chat_provider_models,
             commands::get_chat_api_key,
             commands::set_chat_panel,
@@ -1512,6 +1693,10 @@ pub fn run() {
             if let tauri::RunEvent::Exit = event {
                 persist_window_state(app);
                 service::stop_all(app);
+                // 请 embedding worker 收尾。下面紧接 std::process::exit(0)，正在 await 的
+                // 网络请求不会等到响应——所以**退出不被中断的真正保证是 mark_job_ready 的事务**
+                // （要么记忆 ready 与队列删除同时生效，要么都不生效），这里只是让日志干净些。
+                embedding::stop_worker();
                 // 先显式移除托盘图标：set_visible/destroy 那类 API 会 run_on_main_thread 回投到
                 // 事件循环（本回调正在主线程里跑，投回去没人处理，就是当年「退出流程被拖死」的
                 // 真凶）；remove_tray_by_id 是同步移除 + 析构发 Shell_NotifyIcon(NIM_DELETE)，

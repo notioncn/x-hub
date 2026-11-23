@@ -1,5 +1,26 @@
 use serde::{Deserialize, Serialize};
 
+/// embedding 模型（M1）：OpenAI 兼容 `POST {base_url}/embeddings`。
+///
+/// `base_url` 指向本地（Ollama / LM Studio，回环地址天然通过 `net::ensure_url_allowed`，
+/// 无云模式可用）或远程 API（需显式开启在线）。**不同 (model, dim) 的向量空间不可互比**，
+/// 检索按这两列过滤（见 `repo::memory::search_semantic`），所以 `dim` 是正确性字段而非装饰。
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct EmbeddingModelConfig {
+    pub id: String,
+    pub name: String,
+    pub base_url: String,
+    pub model: String,
+    /// 期望维度；`None` = 首次向量化成功后按实际返回回填。
+    pub dim: Option<i64>,
+    /// 仅保存时携带；读取/落盘一律清空（真实 Key 存系统钥匙串，与 `ChatModelConfig` 同口径）
+    #[serde(default)]
+    pub api_key: String,
+    /// 是否已配置 Key（给前端做状态展示，保存时忽略）
+    #[serde(default)]
+    pub has_api_key: bool,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(rename_all = "lowercase")]
 pub enum ResourceKind {

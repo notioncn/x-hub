@@ -40,11 +40,14 @@ pub struct ToolCtx<'a> {
     /// 回合取消判定。长等待类工具（网络请求）应在等待循环里轮询它，
     /// 让用户点「停止」后不必等请求超时。
     cancel: Option<&'a dyn Fn() -> bool>,
+    /// 当前会话 id（M1 记忆检索用：`working_memory` 按会话隔离，没有会话就查不到该层）。
+    /// `None` = 无会话上下文（单测与非对话路径），相关层跳过而不是猜一个。
+    session_id: Option<&'a str>,
 }
 
 impl<'a> ToolCtx<'a> {
     pub fn new(conn: &'a Connection) -> Self {
-        ToolCtx { conn, cancel: None }
+        ToolCtx { conn, cancel: None, session_id: None }
     }
 
     /// 注入回合取消判定（生产路径由 turn 循环传入）。
@@ -53,9 +56,32 @@ impl<'a> ToolCtx<'a> {
         self
     }
 
+    /// 注入会话 id（生产路径由 turn 循环传入）。与 `with_cancel` 同为 builder 扩展，
+    /// 不改 `new` 的签名，既有调用点与单测不受影响。
+    pub fn with_session(mut self, session_id: &'a str) -> Self {
+        self.session_id = Some(session_id);
+        self
+    }
+
     pub fn cancelled(&self) -> bool {
         self.cancel.is_some_and(|f| f())
     }
+
+    /// 取消判定的函数引用：没有注入（单测、非对话路径）时给一个恒 false 的实现，
+    /// 让要做轮询等待的工具不必到处写 `unwrap_or(&|| false)`。
+    pub fn cancel_fn(&self) -> &'a dyn Fn() -> bool {
+        // never_cancelled 是 'static 的 fn，可安全协变为 &'a dyn Fn
+        self.cancel.unwrap_or(&never_cancelled)
+    }
+
+    /// 当前会话 id；无会话上下文返回 None，调用方自行决定跳过哪一层。
+    pub fn session_id(&self) -> Option<&'a str> {
+        self.session_id
+    }
+}
+
+fn never_cancelled() -> bool {
+    false
 }
 
 /// 内置工具的统一契约（#t45 逐个实现并注册）
@@ -183,6 +209,8 @@ pub fn domain_of(tool_name: &str) -> Option<&'static str> {
         "create_countdown" | "toggle_countdown" | "delete_countdown" => Some("countdowns"),
         // 0.9.0 修复：速达资源/小类此前不广播刷新——AI 建的资源界面看不到（重启才出现）
         "create_resource" | "delete_resource" | "create_subcategory" => Some("resources"),
+        // M1：AI 写记忆后设置页的「AI 记忆」区块要即时可见
+        "save_memory" => Some("memory"),
         _ => None,
     }
 }

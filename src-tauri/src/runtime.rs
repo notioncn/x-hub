@@ -142,6 +142,7 @@ fn builtin_node_exe(_app: &tauri::AppHandle) -> Option<PathBuf> {
 /// 下载并解压内置 Node，返回可执行文件路径。
 #[cfg(all(target_os = "windows", target_arch = "x86_64"))]
 async fn download_builtin_node(app: &tauri::AppHandle) -> Result<PathBuf, String> {
+    crate::net::ensure_online()?;
     let url = format!("https://nodejs.org/dist/{NODE_VERSION}/node-{NODE_VERSION}-win-x64.zip");
     let resp = reqwest::get(&url)
         .await

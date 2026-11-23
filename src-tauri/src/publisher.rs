@@ -208,13 +208,15 @@ async fn upload(
         form = form.part("screenshots[]", part);
     }
 
-    // 上传可能较慢（几 MB 包），给足超时；目标是平台服务端（国内）→ 强制直连（见 crate::net）
+    // 上传可能较慢（几 MB 包），给足超时；公网默认关闭，回环测试与本地服务不受影响。
+    let url = format!("{}{}", base.trim_end_matches('/'), crate::api_spec::submit_extension_path());
+    crate::net::ensure_url_allowed(&url)?;
     let client = crate::net::direct()
         .timeout(std::time::Duration::from_secs(180))
         .build()
         .map_err(|e| e.to_string())?;
     let resp = client
-        .post(format!("{}{}", base.trim_end_matches('/'), crate::api_spec::submit_extension_path()))
+        .post(url)
         .bearer_auth(token)
         .multipart(form)
         .send()
@@ -419,6 +421,7 @@ pub async fn fetch_remote_screenshots(urls: Vec<String>) -> Result<Vec<String>, 
             log::warn!("引用截图跳过非 http(s) 地址: {url}");
             continue;
         }
+        crate::net::ensure_url_allowed(url)?;
         let resp = match client.get(url).send().await {
             Ok(r) if r.status().is_success() => r,
             Ok(r) => {

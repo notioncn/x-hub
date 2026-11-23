@@ -305,6 +305,10 @@ export interface AppConfig {
   clock_quote: string // 时钟卡片语录（可配置，空串回退默认）
   notice_duration_ms: number // 右下角通知弹窗驻留时长（毫秒，1000–60000）
   online_enabled: boolean // 联网功能总开关（默认开）
+  /** AI 记忆总开关（M1，默认开）：关闭后 recall_memory / save_memory 不下发给模型，
+   *  后台向量化停摆。已写入的记忆数据原样保留（关的是功能，不销毁用户资产）。
+   *  记忆本身不依赖网络：无向量时按重要度/新近回落；联网只发生在配了远程 embedding 模型时 */
+  memory_enabled: boolean
   /** 云同步「自动同步」开关（默认关）：开 = outbox 非空 / 定时 / 聚焦自动同步；关 = 只手动「立即同步」 */
   sync_auto_enabled: boolean
   /** AI 助手默认权限档：readonly（仅可查看）/ ask（每次都问，默认）/ full（完全权限）。
@@ -912,8 +916,17 @@ export interface DataPathInfo {
   mode: 'default' | 'custom' | 'portable'
 }
 
-// 开机自启动已按用户要求移除（2026-10-31，macOS 移植版）：后端命令仍在
-//（留作后续恢复入口），前端不再提供设置项与调用。
+/** 开机自启动真实状态：区分「用户意图」与「系统里是否真的会生效」 */
+export interface AutostartStatus {
+  /** 是否真正会开机自启 = configured && registered && !os_disabled */
+  enabled: boolean
+  /** 用户开关意图（config.run_at_startup） */
+  configured: boolean
+  /** Windows Run 键或 macOS LaunchAgent 已注册且指向当前应用 */
+  registered: boolean
+  /** 被任务管理器/安全软件在启动项里禁用 */
+  os_disabled: boolean
+}
 
 
 export interface WeatherCurrent {
@@ -1179,6 +1192,93 @@ export interface ChatModelConfig {
   has_api_key: boolean
   provider_name?: string
 }
+
+/**
+ * embedding 模型（M1 记忆地基）。
+ *
+ * **故意不放进 `AppConfig`**：它只由 `save_embedding_model` 专用命令写盘，
+ * 与 `dev_extensions` / `skill_roots` 同一口径（后端 `BACKEND_MANAGED_FIELDS` 已登记 +
+ * `merge_disk_authoritative` 已合并，两处保护都在）。放进 AppConfig 反而会让前端启动快照的
+ * 旧 `dim` 被整份提交——worker 回填的真实维度就被冲掉了。
+ *
+ * `dim` 为 null = 未指定，worker 首次向量化成功后按实际返回回填（后端行为，前端只读展示）。
+ * 不同 (model, dim) 的向量空间不可互比，检索时按这两列过滤，所以 dim 是正确性字段。
+ */
+export interface EmbeddingModelConfig {
+  id: string
+  name: string
+  base_url: string
+  model: string
+  dim: number | null
+  /** 仅保存时携带；读取时后端一律清空（真实 Key 存系统钥匙串，与对话模型同口径） */
+  api_key: string
+  has_api_key: boolean
+}
+
+/** 四层记忆的原始行（后端 repo::memory 的四个结构，camelCase）。
+ *  注意**不含 embedding**：后端序列化的是元信息列，二进制不进 JSON。 */
+export interface MemoryWorkingRow {
+  id: string
+  sessionId: string
+  content: string
+  metadata: string
+  importance: number
+  createdAt: string
+  lastAccessed: string
+  accessCount: number
+}
+export interface MemoryEpisodicRow {
+  id: string
+  threadId: string | null
+  summary: string
+  keyFacts: string
+  topics: string
+  importance: number
+  createdAt: string
+  expiresAt: string | null
+}
+export interface MemorySemanticRow {
+  id: string
+  content: string
+  embeddingStatus: string
+  embeddingModel: string | null
+  embeddingDim: number | null
+  metadata: string
+  importance: number
+  createdAt: string
+  lastAccessed: string
+  accessCount: number
+}
+export interface MemoryProfileRow {
+  key: string
+  value: string
+  confidence: number
+  source: string
+  updatedAt: string
+}
+export interface MemoryCounts {
+  working: number
+  episodic: number
+  semantic: number
+  profile: number
+  jobsPending: number
+}
+export interface MemoryListView {
+  working: MemoryWorkingRow[]
+  episodic: MemoryEpisodicRow[]
+  semantic: MemorySemanticRow[]
+  profile: MemoryProfileRow[]
+  counts: MemoryCounts
+}
+export interface MemoryClearCounts {
+  working: number
+  episodic: number
+  semantic: number
+  profile: number
+  jobs: number
+}
+/** 记忆类型：与后端 delete_memory 的 kind 分派一一对应 */
+export type MemoryKind = 'working' | 'episodic' | 'semantic' | 'profile'
 
 /** 平台免费额度在界面上的单一入口名（与后端 `chat.rs::PLATFORM_ENTRY_NAME` 是同一个值，改动需两端同步） */
 export const PLATFORM_ENTRY_NAME = 'x-hub 平台'
@@ -1685,6 +1785,8 @@ export const tauriApi = {
   recorderCancel: () => invoke<void>('recorder_cancel'),
   /** 在资源管理器/Finder 中定位产物文件 */
   recorderReveal: (path: string) => invoke<void>('recorder_reveal', { path }),
+  getRunAtStartup: () => invoke<AutostartStatus>('get_run_at_startup'),
+  setRunAtStartup: (enabled: boolean) => invoke<void>('set_run_at_startup', { enabled }),
   getStartupHidden: () => invoke<boolean>('get_startup_hidden'),
   /** 右下角通知窗：前端上报内容高度→后端锚定工作区右下角并显示 */
   noticeReady: () => invoke<void>('notice_ready'),
@@ -1793,6 +1895,19 @@ export const tauriApi = {
     channel.onmessage = onEvent
     return invoke<string>('ai_transform_note', { content, onEvent: channel })
   },
+  /** 记忆列表（可按关键词过滤）。用户要能看见 AI 到底记住了什么 */
+  listMemories: (query?: string, limit?: number) =>
+    invoke<MemoryListView>('list_memories', { query: query ?? null, limit: limit ?? null }),
+  /** 删一条记忆；profile 传的 id 实为 key。返回 false = 未找到（后端不谎报成功） */
+  deleteMemory: (kind: MemoryKind, id: string) =>
+    invoke<boolean>('delete_memory', { kind, id }),
+  /** 清空四层 + 待向量化队列（单事务），返回各层实删条数 */
+  clearMemories: () => invoke<MemoryClearCounts>('clear_memories'),
+  /** embedding 模型（M1）：只由专用命令读写，不经 saveConfig 整份提交 */
+  getEmbeddingModel: () => invoke<EmbeddingModelConfig | null>('get_embedding_model'),
+  /** 传 null = 清除配置，记忆退回重要度/新近回落 */
+  saveEmbeddingModel: (model: EmbeddingModelConfig | null) =>
+    invoke<EmbeddingModelConfig | null>('save_embedding_model', { model }),
   getChatModels: () => invoke<ChatModelConfig[]>('get_chat_models'),
   /** 平台可用模型（「使用平台免费额度」；需登录账号） */
   platformModels: () => invoke<string[]>('platform_models'),

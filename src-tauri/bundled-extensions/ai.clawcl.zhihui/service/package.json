@@ -1,0 +1,6 @@
+{
+  "name": "zhihui-service",
+  "private": true,
+  "type": "commonjs",
+  "description": "智汇舱 service 后端（Node 内置模块 + node:sqlite，无第三方依赖）"
+}

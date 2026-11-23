@@ -10,6 +10,7 @@
 pub mod approval;
 pub mod builtin;
 pub mod context;
+pub mod memory_tools;
 pub mod ext_tools;
 pub mod prompt;
 pub mod state;

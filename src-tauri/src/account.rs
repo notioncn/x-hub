@@ -189,6 +189,7 @@ pub(crate) fn api_error(status: reqwest::StatusCode, body: &str) -> String {
 }
 
 pub(crate) async fn post_json(url: &str, token: Option<&str>, body: Value) -> Result<Value, String> {
+    crate::net::ensure_url_allowed(url)?;
     let c = client()?;
     let mut req = c.post(url).json(&body);
     if let Some(t) = token {
@@ -212,9 +213,11 @@ pub(crate) async fn post_json(url: &str, token: Option<&str>, body: Value) -> Re
 
 pub(crate) async fn get_json(path: &str, token: &str) -> Result<Value, String> {
     let base = server_url();
+    let url = format!("{base}{path}");
+    crate::net::ensure_url_allowed(&url)?;
     let c = client()?;
     let resp = c
-        .get(format!("{base}{path}"))
+        .get(url)
         .bearer_auth(token)
         .send()
         .await

@@ -80,6 +80,7 @@ fn require_token() -> Result<String, String> {
 /// 公开读取不该因此 401（公开列表本来就允许匿名读）。
 async fn get_public(path: &str) -> Result<Value, String> {
     let url = format!("{}{path}", crate::account::server_url());
+    crate::net::ensure_url_allowed(&url)?;
     let client = crate::net::direct()
         .timeout(Duration::from_secs(REQUEST_TIMEOUT_SECS))
         .build()

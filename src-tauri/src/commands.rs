@@ -3,9 +3,9 @@ use crate::config;
 use crate::config::AppConfig;
 use crate::models::{
     ChatMessage, ChatModelConfig, ChatSession, ClipboardItem, Countdown, DetachedSticky,
-    ImportedNoteSheet, Note, NoteFolder, NoteImageGcReport, NoteLinks, PurgeReport, RepeatRule,
-    Resource, ResourceKind, ResourceSubcategory, ResourceZone, SearchResult, Snippet, Sticky, Tag,
-    Todo, TodoOccurrence, TodoTag, TodoTagLink,
+    EmbeddingModelConfig, ImportedNoteSheet, Note, NoteFolder, NoteImageGcReport, NoteLinks,
+    PurgeReport, RepeatRule, Resource, ResourceKind, ResourceSubcategory, ResourceZone, SearchResult,
+    Snippet, Sticky, Tag, Todo, TodoOccurrence, TodoTag, TodoTagLink,
 };
 use crate::process;
 use crate::repo::{
@@ -2566,7 +2566,7 @@ pub fn export_todos(path: String, content: String) -> Result<(), String> {
 
 // ---------- 数据备份 / 恢复 ----------
 
-/// 备份数据到指定目录：把在线备份的数据库（SQLite backup API）与图标目录
+/// 备份数据到指定目录：把在线备份的数据库（SQLite backup API）、图标目录与扩展状态
 /// 打包成单个压缩包（如 `x-hub-backup-20260815-143022.zip`），避免散落。
 /// 返回生成的压缩包文件名。
 #[tauri::command]
@@ -2610,6 +2610,9 @@ pub fn backup_data(state: State<'_, DbState>, target_dir: String) -> Result<Stri
         write_dir_to_zip(&mut zip, &icons, "icons", opts)?;
     }
 
+    // extensions/：只带持久状态，不带代码、缓存或扩展私有 .data
+    write_extension_state_to_zip(&mut zip, &app_data, opts)?;
+
     zip.finish()
         .map_err(|e| format!("完成备份压缩包失败: {}", e))?;
     let _ = std::fs::remove_file(&tmp_db);
@@ -2618,25 +2621,33 @@ pub fn backup_data(state: State<'_, DbState>, target_dir: String) -> Result<Stri
     Ok(name)
 }
 
-/// 递归把目录写入压缩包（压缩包内路径统一用 `/` 分隔）
+/// 递归把目录写入压缩包（压缩包内路径统一用 `/` 分隔），不跟随符号链接。
 fn write_dir_to_zip(
     zip: &mut zip::ZipWriter<std::fs::File>,
     dir: &std::path::Path,
     prefix: &str,
     opts: zip::write::SimpleFileOptions,
 ) -> Result<(), String> {
+    let root_meta = std::fs::symlink_metadata(dir).map_err(|e| e.to_string())?;
+    if !root_meta.is_dir() || root_meta.file_type().is_symlink() {
+        return Ok(());
+    }
     for entry in std::fs::read_dir(dir).map_err(|e| e.to_string())? {
         let entry = entry.map_err(|e| e.to_string())?;
         let path = entry.path();
+        let file_type = entry.file_type().map_err(|e| e.to_string())?;
+        if file_type.is_symlink() {
+            continue;
+        }
         let fname = entry.file_name().to_string_lossy().into_owned();
         let zname = if prefix.is_empty() {
             fname
         } else {
             format!("{}/{}", prefix, fname)
         };
-        if path.is_dir() {
+        if file_type.is_dir() {
             write_dir_to_zip(zip, &path, &zname, opts)?;
-        } else {
+        } else if file_type.is_file() {
             zip.start_file(&zname, opts).map_err(|e| e.to_string())?;
             let mut f = std::fs::File::open(&path).map_err(|e| e.to_string())?;
             std::io::copy(&mut f, zip).map_err(|e| e.to_string())?;
@@ -2645,7 +2656,118 @@ fn write_dir_to_zip(
     Ok(())
 }
 
-/// 从备份压缩包恢复数据：解压出数据库与图标暂存，重启应用后生效
+pub(crate) const EXTENSION_STATE_FILES: [&str; 4] = [
+    ".storage.json",
+    ".config.json",
+    ".permissions.json",
+    ".deploy-config.json",
+];
+
+/// 与扩展协议保持同一目录名规则，防止恢复时生成隐藏目录或路径组件。
+pub(crate) fn is_valid_extension_dir_name(id: &str) -> bool {
+    !id.is_empty()
+        && id.len() <= 128
+        && !id.starts_with('.')
+        && !id.contains("..")
+        && id
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-'))
+}
+
+fn is_regular_file(path: &std::path::Path) -> bool {
+    std::fs::symlink_metadata(path)
+        .map(|m| m.file_type().is_file())
+        .unwrap_or(false)
+}
+
+fn write_regular_file_to_zip(
+    zip: &mut zip::ZipWriter<std::fs::File>,
+    source: &std::path::Path,
+    archive_name: String,
+    opts: zip::write::SimpleFileOptions,
+) -> Result<(), String> {
+    if !is_regular_file(source) {
+        return Ok(());
+    }
+    zip.start_file(archive_name, opts).map_err(|e| e.to_string())?;
+    let mut f = std::fs::File::open(source).map_err(|e| e.to_string())?;
+    std::io::copy(&mut f, zip).map_err(|e| e.to_string())?;
+    Ok(())
+}
+
+/// 扩展备份只包含共享存储和每个合法扩展目录的四个状态点文件。
+fn write_extension_state_to_zip(
+    zip: &mut zip::ZipWriter<std::fs::File>,
+    app_data: &std::path::Path,
+    opts: zip::write::SimpleFileOptions,
+) -> Result<(), String> {
+    let root = app_data.join("extensions");
+    let Ok(root_meta) = std::fs::symlink_metadata(&root) else {
+        return Ok(());
+    };
+    if !root_meta.is_dir() || root_meta.file_type().is_symlink() {
+        return Ok(());
+    }
+
+    write_regular_file_to_zip(
+        zip,
+        &root.join(".shared-storage.json"),
+        "extensions/.shared-storage.json".into(),
+        opts,
+    )?;
+    for entry in std::fs::read_dir(&root).map_err(|e| e.to_string())? {
+        let entry = entry.map_err(|e| e.to_string())?;
+        let file_type = entry.file_type().map_err(|e| e.to_string())?;
+        if !file_type.is_dir() || file_type.is_symlink() {
+            continue;
+        }
+        let Ok(id) = entry.file_name().into_string() else {
+            continue;
+        };
+        if !is_valid_extension_dir_name(&id) {
+            continue;
+        }
+        for name in EXTENSION_STATE_FILES {
+            write_regular_file_to_zip(
+                zip,
+                &entry.path().join(name),
+                format!("extensions/{id}/{name}"),
+                opts,
+            )?;
+        }
+    }
+    Ok(())
+}
+
+fn has_only_normal_components(path: &std::path::Path) -> bool {
+    !path.as_os_str().is_empty()
+        && path
+            .components()
+            .all(|c| matches!(c, std::path::Component::Normal(_)))
+}
+
+/// ZIP 中允许落盘的扩展状态路径；代码、.data、node_modules 与嵌套文件均不匹配。
+fn is_extension_state_path(path: &std::path::Path) -> bool {
+    if !has_only_normal_components(path) {
+        return false;
+    }
+    let parts = path
+        .components()
+        .map(|c| match c {
+            std::path::Component::Normal(s) => s.to_str(),
+            _ => None,
+        })
+        .collect::<Option<Vec<_>>>();
+    match parts.as_deref() {
+        Some(["extensions", ".shared-storage.json"]) => true,
+        Some(["extensions", id, name]) => {
+            is_valid_extension_dir_name(id) && EXTENSION_STATE_FILES.contains(name)
+        }
+        _ => false,
+    }
+}
+
+/// 从备份压缩包恢复数据：解压出数据库、图标与扩展状态暂存，重启应用后生效
 /// （运行中的数据库文件被占用，无法直接覆盖，采用启动时应用的方式）
 #[tauri::command]
 pub fn restore_data(source: String) -> Result<(), String> {
@@ -2658,51 +2780,83 @@ pub fn restore_data(source: String) -> Result<(), String> {
     let file = std::fs::File::open(zip_path).map_err(|e| format!("打开备份压缩包失败: {}", e))?;
     let mut archive =
         zip::ZipArchive::new(file).map_err(|e| format!("备份压缩包无效或已损坏: {}", e))?;
-
-    // 清理旧的暂存内容
-    let restore_db = app_data.join("restore.db");
-    let restore_icons = app_data.join("restore_icons");
-    let _ = std::fs::remove_file(&restore_db);
-    let _ = std::fs::remove_dir_all(&restore_icons);
-
-    let mut found_db = false;
-    for i in 0..archive.len() {
-        let mut entry = archive.by_index(i).map_err(|e| e.to_string())?;
-        // enclosed_name 防止路径穿越（zip slip）；非法路径条目直接跳过
-        let Some(rel) = entry.enclosed_name().map(|p| p.to_path_buf()) else {
-            continue;
-        };
-        if entry.is_dir() {
-            continue;
-        }
-        let rel_str = rel.to_string_lossy().replace('\\', "/");
-        if rel_str == "app.db" {
-            let mut out = std::fs::File::create(&restore_db).map_err(|e| e.to_string())?;
-            std::io::copy(&mut entry, &mut out)
-                .map_err(|e| format!("恢复数据库失败: {}", e))?;
-            found_db = true;
-        } else if let Some(inner) = rel_str.strip_prefix("icons/") {
-            let dst = restore_icons.join(inner);
-            if let Some(parent) = dst.parent() {
-                let _ = std::fs::create_dir_all(parent);
-            }
-            let mut out = std::fs::File::create(&dst).map_err(|e| e.to_string())?;
-            std::io::copy(&mut entry, &mut out).map_err(|e| format!("恢复图标失败: {}", e))?;
-        }
-    }
-
-    if !found_db {
-        let _ = std::fs::remove_file(&restore_db);
-        let _ = std::fs::remove_dir_all(&restore_icons);
-        return Err("备份压缩包中未找到 app.db".into());
-    }
-
-    // 写入待恢复标志
-    std::fs::write(app_data.join(".restore_pending"), "1")
-        .map_err(|e| format!("写入恢复标志失败: {}", e))?;
-
+    stage_restore_archive(&mut archive, &app_data)?;
     log::info!("数据恢复已暂存，重启后生效 <- {}", source);
     Ok(())
+}
+
+fn clear_restore_staging(app_data: &std::path::Path) {
+    let _ = std::fs::remove_file(app_data.join("restore.db"));
+    let _ = std::fs::remove_dir_all(app_data.join("restore_icons"));
+    let _ = std::fs::remove_dir_all(app_data.join("restore_extensions"));
+}
+
+fn stage_restore_archive<R: std::io::Read + std::io::Seek>(
+    archive: &mut zip::ZipArchive<R>,
+    app_data: &std::path::Path,
+) -> Result<(), String> {
+    // 新选择会替换整份暂存；失败时同时撤掉 pending，避免启动应用半份新数据。
+    clear_restore_staging(app_data);
+    let _ = std::fs::remove_file(app_data.join(".restore_pending"));
+
+    let result = (|| {
+        let restore_db = app_data.join("restore.db");
+        let restore_icons = app_data.join("restore_icons");
+        let restore_extensions = app_data.join("restore_extensions");
+        let mut found_db = false;
+        for i in 0..archive.len() {
+            let mut entry = archive.by_index(i).map_err(|e| e.to_string())?;
+            // enclosed_name 防 zip slip；Normal 组件再拒绝 '.'、'..'、根路径与盘符。
+            let Some(rel) = entry.enclosed_name().map(|p| p.to_path_buf()) else {
+                continue;
+            };
+            if !has_only_normal_components(&rel) {
+                continue;
+            }
+            // Windows 把反斜杠也视为分隔符；归一后再验一次，避免跨平台穿越。
+            let rel = std::path::PathBuf::from(rel.to_string_lossy().replace('\\', "/"));
+            if !has_only_normal_components(&rel) || entry.is_dir() {
+                continue;
+            }
+            let rel_str = rel.to_string_lossy();
+            if rel_str == "app.db" {
+                let mut out = std::fs::File::create(&restore_db).map_err(|e| e.to_string())?;
+                std::io::copy(&mut entry, &mut out)
+                    .map_err(|e| format!("恢复数据库失败: {}", e))?;
+                found_db = true;
+            } else if let Some(inner) = rel_str.strip_prefix("icons/") {
+                let dst = restore_icons.join(inner);
+                if let Some(parent) = dst.parent() {
+                    std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+                }
+                let mut out = std::fs::File::create(&dst).map_err(|e| e.to_string())?;
+                std::io::copy(&mut entry, &mut out)
+                    .map_err(|e| format!("恢复图标失败: {}", e))?;
+            } else if is_extension_state_path(&rel) {
+                let inner = rel.strip_prefix("extensions").map_err(|e| e.to_string())?;
+                let dst = restore_extensions.join(inner);
+                if let Some(parent) = dst.parent() {
+                    std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+                }
+                let mut out = std::fs::File::create(&dst).map_err(|e| e.to_string())?;
+                std::io::copy(&mut entry, &mut out)
+                    .map_err(|e| format!("恢复扩展状态失败: {}", e))?;
+            }
+        }
+
+        if !found_db {
+            return Err("备份压缩包中未找到 app.db".into());
+        }
+        std::fs::write(app_data.join(".restore_pending"), "1")
+            .map_err(|e| format!("写入恢复标志失败: {}", e))?;
+        Ok(())
+    })();
+
+    if result.is_err() {
+        clear_restore_staging(app_data);
+        let _ = std::fs::remove_file(app_data.join(".restore_pending"));
+    }
+    result
 }
 
 // ---------- 数据存储路径（可迁移 / 便携） ----------
@@ -2801,7 +2955,7 @@ pub fn change_data_dir(
 /// 数据目录迁移时不需要跟着走的顶层条目：
 /// - `app.db*`：数据库走 `conn.backup` 在线快照；直接复制运行中的 `app.db` /
 ///   `-wal` / `-shm` 会把不一致状态带到新目录；
-/// - `restore.db` / `restore_icons` / `.restore_pending`：待恢复的一次性中间态；
+/// - `restore.db` / `restore_icons` / `restore_extensions` / `.restore_pending`：待恢复的一次性中间态；
 /// - `logs` / `updates`：日志与已下载/待应用的更新包，可重建；
 ///   （`runtime/` 内置 Node **要复制**：没有系统 Node 的用户迁移后 service 扩展
 ///   仍需它才能启动，跳过会变成一次隐性下载）
@@ -2812,6 +2966,7 @@ fn data_root_entry_skipped(name: &str) -> bool {
             name,
             "restore.db"
                 | "restore_icons"
+                | "restore_extensions"
                 | ".restore_pending"
                 | "logs"
                 | "updates"
@@ -3142,10 +3297,11 @@ fn extract_app_icon_with_source(target: &str, icon_source: Option<&str>) -> Opti
     if let Some(dir) = output_path.parent() {
         std::fs::create_dir_all(dir).ok()?;
     }
+    #[cfg(target_os = "windows")]
+    let resolved;
     let bmp_source: &str = {
         #[cfg(target_os = "windows")]
         {
-            let resolved;
             if let Some(s) = icon_source {
                 s
             } else if process::is_shell_app_target(target) {
@@ -4512,6 +4668,161 @@ pub fn save_chat_models(models: Vec<ChatModelConfig>) -> Result<Vec<ChatModelCon
         .collect())
 }
 
+// ---------------------------------------------------------------------------
+// AI 记忆管理（M1 收尾）：用户要能看见 AI 记住了什么，并且能删
+// ---------------------------------------------------------------------------
+
+/// 四层记忆的界面视图。各层结构本身不含 embedding BLOB（`SemanticMemory` 只有
+/// status/model/dim 三个元信息列），所以序列化安全：二进制塞 JSON 既无意义
+/// 又会把响应体撑大（1024 维 float ≈ 4KB/条）。
+#[derive(serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct MemoryListView {
+    pub working: Vec<crate::repo::memory::WorkingMemory>,
+    pub episodic: Vec<crate::repo::memory::EpisodicMemory>,
+    pub semantic: Vec<crate::repo::memory::SemanticMemory>,
+    pub profile: Vec<crate::repo::memory::ProfileEntry>,
+    pub counts: crate::repo::memory::MemoryCounts,
+}
+
+/// 广播记忆变更，让各窗口的管理界面即时刷新。
+///
+/// 只在真改了数据时发：删了个不存在的 id 不该触发刷新（否则界面会做无谓重拉）。
+fn emit_memory_changed() {
+    if let Some(app) = crate::APP_HANDLE.get() {
+        use tauri::Emitter;
+        let _ = app.emit("memory-changed", ());
+    }
+}
+
+/// 列出记忆（可按关键词过滤）。limit 各层统一，分页先不做。
+#[tauri::command]
+pub fn list_memories(
+    state: State<'_, DbState>,
+    query: Option<String>,
+    limit: Option<i64>,
+) -> Result<MemoryListView, String> {
+    let conn = state.0.lock().map_err(|_| "数据库锁异常")?;
+    let q = query.as_deref();
+    let lim = limit.unwrap_or(50).clamp(1, 500);
+    Ok(MemoryListView {
+        working: crate::repo::memory::list_working_all(&conn, q, lim).map_err(|e| e.to_string())?,
+        episodic: crate::repo::memory::list_episodic_all(&conn, q, lim).map_err(|e| e.to_string())?,
+        semantic: crate::repo::memory::list_semantic_all(&conn, q, lim).map_err(|e| e.to_string())?,
+        profile: crate::repo::memory::list_profile_filtered(&conn, q).map_err(|e| e.to_string())?,
+        counts: crate::repo::memory::counts(&conn).map_err(|e| e.to_string())?,
+    })
+}
+
+/// 删一条记忆。kind 决定哪一层；profile 传的是 key 而非 id。
+///
+/// 返回 false = 没找到该行，**不谎报成功**：界面若把「删了个不存在的 id」显示成
+/// 「已删除」，用户会以为自己的记忆清掉了，实际还在——这是隐私相关的误导。
+#[tauri::command]
+pub fn delete_memory(state: State<'_, DbState>, kind: String, id: String) -> Result<bool, String> {
+    // 锁必须在 emit 之前放掉：持锁广播会让「收到事件就立刻 list_memories 刷新」的前端
+    // 卡在同一把锁上。底座在退出路径上已踩过同类坑（事件回投事件循环把流程拖死），
+    // 这里用显式作用域把「写库」与「通知」切开，不靠 guard 的隐式 Drop 顺序。
+    let removed = {
+        let conn = state.0.lock().map_err(|_| "数据库锁异常")?;
+        match kind.as_str() {
+            "working" => crate::repo::memory::delete_working(&conn, &id),
+            "episodic" => crate::repo::memory::delete_episodic(&conn, &id),
+            // semantic 删除同事务连带清掉它的 embedding_job
+            "semantic" => crate::repo::memory::delete_semantic(&conn, &id),
+            // profile 的主键是 key
+            "profile" => crate::repo::memory::delete_profile(&conn, &id),
+            other => return Err(format!("未知的记忆类型：{other}")),
+        }
+        .map_err(|e| e.to_string())?
+    };
+    if removed {
+        emit_memory_changed();
+    }
+    log::info!("删除记忆 {kind}/{id}: {}", if removed { "成功" } else { "未找到" });
+    Ok(removed)
+}
+
+/// 清空全部记忆（四层 + 待向量化队列），单事务。
+///
+/// 「删光我的记忆」的隐私出口：要么全删、要么全不动，不允许半清空——
+/// 用户点了「全部删除」后若还剩 profile 层，他会以为删干净了。
+/// 返回各层实际删除条数，界面如实报告而不是只说「已清空」。
+#[tauri::command]
+pub fn clear_memories(state: State<'_, DbState>) -> Result<crate::repo::memory::ClearCounts, String> {
+    // 同 delete_memory：先放锁再广播，避免刷新的前端卡在同一把锁上
+    let counts = {
+        let conn = state.0.lock().map_err(|_| "数据库锁异常")?;
+        crate::repo::memory::clear_all(&conn).map_err(|e| e.to_string())?
+    };
+    emit_memory_changed();
+    log::info!(
+        "清空 AI 记忆：working={} episodic={} semantic={} profile={} jobs={}",
+        counts.working, counts.episodic, counts.semantic, counts.profile, counts.jobs
+    );
+    Ok(counts)
+}
+
+/// embedding 模型（M1 记忆地基）：读取当前配置，Key 状态现查钥匙串回填。
+///
+/// 与 `get_chat_models` 同构，但只有一条：向量空间由 (model, dim) 决定，
+/// 同时挂多个 embedding 模型会让「哪条记忆该用哪个向量比」变成猜谜。
+#[tauri::command]
+pub fn get_embedding_model() -> Result<Option<EmbeddingModelConfig>, String> {
+    let cfg = config::load();
+    Ok(cfg.embedding_model.map(|mut m| {
+        m.has_api_key = crate::chat::get_api_key(&crate::embedding::keyslot(&m.id)).is_some();
+        m
+    }))
+}
+
+/// 保存 embedding 模型配置（M1）。传 `None` = 清除配置，记忆退回重要度/新近回落。
+///
+/// 口径与 `save_chat_models` 一致：非空 api_key 写钥匙串、落盘一律清空（配置文件里不留明文）；
+/// 另走 `config::lock()` 防并发快照互覆。
+///
+/// `dim` 不由前端决定：留 `None` 时 worker 首次向量化成功后按实际返回回填。
+/// 前端若传来 dim 则视为用户显式指定（某些提供商支持投影维度），原样保留。
+#[tauri::command]
+pub fn save_embedding_model(model: Option<EmbeddingModelConfig>) -> Result<Option<EmbeddingModelConfig>, String> {
+    let _guard = crate::config::lock();
+    let mut cfg = config::load();
+
+    let Some(m) = model else {
+        cfg.embedding_model = None;
+        config::save(&cfg)?;
+        log::info!("已清除 embedding 模型配置（记忆退回回落检索）");
+        return Ok(None);
+    };
+
+    // 必填项校验：缺任何一项都无法发起向量化，存进去只会让 worker 每轮空报错
+    if m.id.trim().is_empty() || m.model.trim().is_empty() {
+        return Err("embedding 模型的 id 与模型名不能为空".into());
+    }
+    // 端点校验复用对话模型那条链：只放行 http/https、禁内嵌凭据与 # 片段。
+    // 不新造校验函数——两处校验口径一旦漂移，就会出现「对话能连、embedding 连不上」的疑难杂症。
+    crate::credentials::validate_endpoint(&m.base_url)?;
+
+    let mut m = m;
+    if !m.api_key.trim().is_empty() {
+        crate::chat::save_api_key(&crate::embedding::keyslot(&m.id), m.api_key.trim())?;
+    }
+    // Key 不落盘；has_api_key 现查回填，供界面显示状态
+    m.api_key.clear();
+    m.has_api_key = crate::chat::get_api_key(&crate::embedding::keyslot(&m.id)).is_some();
+    // 维度非负：脏值会让「同 (model,dim)」过滤永远查不到东西
+    if let Some(d) = m.dim {
+        if d <= 0 {
+            return Err("embedding 维度必须是正整数".into());
+        }
+    }
+
+    cfg.embedding_model = Some(m.clone());
+    config::save(&cfg)?;
+    log::info!("保存 embedding 模型: {}", m.model);
+    Ok(Some(m))
+}
+
 /// 供应商级 Key 传播：同一「供应商名称 + base_url」组内任意模型已存有 Key 时，
 /// 补齐到组内其余模型。以名称 + URL 为组，多账号同 URL（名称不同）互不串 Key。
 fn propagate_provider_keys(models: &[ChatModelConfig]) {
@@ -5160,6 +5471,10 @@ pub async fn send_agent_message(
                 "stickies" => Some(("stickies-changed", None)),
                 "countdowns" => Some(("countdowns-changed", None)),
                 "resources" => Some(("resources-changed", None)),
+                // M1 记忆：当前还没有消费该事件的界面（设置页的「AI 记忆」区块在 M2 做），
+                // 但域→事件的映射要先接上——登记了域却漏在这里，就是 0.9.0 修过的
+                // 「AI 改了库、界面永不刷新」那类隐性断裂。事件先空发，前端接上即生效。
+                "memory" => Some(("memory-changed", None)),
                 _ => None,
             };
             if let Some((primary, secondary)) = event {
@@ -5703,6 +6018,128 @@ fn parse_kind(kind: &str) -> Result<ResourceKind, String> {
 mod tests {
     use super::*;
 
+    #[test]
+    fn extension_backup_includes_only_regular_state_files() {
+        let dir = tempfile::tempdir().unwrap();
+        let app_data = dir.path().join("data");
+        let ext = app_data.join("extensions/com.demo");
+        std::fs::create_dir_all(ext.join(".data")).unwrap();
+        std::fs::create_dir_all(ext.join("node_modules/pkg")).unwrap();
+        std::fs::write(app_data.join("extensions/.shared-storage.json"), "shared").unwrap();
+        for name in EXTENSION_STATE_FILES {
+            std::fs::write(ext.join(name), name).unwrap();
+        }
+        std::fs::write(ext.join("manifest.json"), "{}").unwrap();
+        std::fs::write(ext.join("index.js"), "code").unwrap();
+        std::fs::write(ext.join(".data/private.db"), "private").unwrap();
+        std::fs::write(ext.join("node_modules/pkg/index.js"), "dependency").unwrap();
+        for id in [".hidden", "bad..id"] {
+            let other = app_data.join("extensions").join(id);
+            std::fs::create_dir_all(&other).unwrap();
+            std::fs::write(other.join(".storage.json"), "skip").unwrap();
+        }
+        let directory_state = app_data.join("extensions/com.dirstate/.storage.json");
+        std::fs::create_dir_all(&directory_state).unwrap();
+
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(&ext, app_data.join("extensions/com.linked")).unwrap();
+            let linked_state = app_data.join("extensions/com.linkfile");
+            std::fs::create_dir_all(&linked_state).unwrap();
+            std::os::unix::fs::symlink(
+                ext.join(".storage.json"),
+                linked_state.join(".storage.json"),
+            )
+            .unwrap();
+        }
+
+        let zip_path = dir.path().join("backup.zip");
+        let mut writer = zip::ZipWriter::new(std::fs::File::create(&zip_path).unwrap());
+        let opts = zip::write::SimpleFileOptions::default()
+            .compression_method(zip::CompressionMethod::Deflated);
+        write_extension_state_to_zip(&mut writer, &app_data, opts).unwrap();
+        writer.finish().unwrap();
+
+        let mut archive = zip::ZipArchive::new(std::fs::File::open(&zip_path).unwrap()).unwrap();
+        let names = (0..archive.len())
+            .map(|i| archive.by_index(i).unwrap().name().to_string())
+            .collect::<std::collections::BTreeSet<_>>();
+        let expected = [
+            "extensions/.shared-storage.json".to_string(),
+            "extensions/com.demo/.storage.json".to_string(),
+            "extensions/com.demo/.config.json".to_string(),
+            "extensions/com.demo/.permissions.json".to_string(),
+            "extensions/com.demo/.deploy-config.json".to_string(),
+        ]
+        .into_iter()
+        .collect::<std::collections::BTreeSet<_>>();
+        assert_eq!(names, expected);
+    }
+
+    #[test]
+    fn restore_stages_only_legacy_and_exact_extension_state_paths() {
+        let dir = tempfile::tempdir().unwrap();
+        let app_data = dir.path().join("data");
+        std::fs::create_dir_all(&app_data).unwrap();
+        let mut writer = zip::ZipWriter::new(std::io::Cursor::new(Vec::new()));
+        let opts = zip::write::SimpleFileOptions::default()
+            .compression_method(zip::CompressionMethod::Deflated);
+        for (name, content) in [
+            ("app.db", "new-db"),
+            ("icons/nested/a.png", "icon"),
+            ("extensions/.shared-storage.json", "new-shared"),
+            ("extensions/com.demo/.storage.json", "new-storage"),
+            ("extensions/com.demo/.config.json", "new-config"),
+            ("extensions/com.demo/.permissions.json", "new-permissions"),
+            ("extensions/com.demo/.deploy-config.json", "new-deploy"),
+            ("extensions/com.demo/manifest.json", "code"),
+            ("extensions/com.demo/.data/private.db", "private"),
+            ("extensions/com.demo/node_modules/pkg/index.js", "dependency"),
+            ("extensions/com.demo/nested/.storage.json", "nested"),
+            ("extensions/com.demo/.storage.json/extra", "not-a-file"),
+            ("extensions/.hidden/.storage.json", "hidden"),
+            ("extensions/bad..id/.storage.json", "bad-id"),
+            ("app.json", "out-of-scope"),
+            ("../outside.txt", "traversal"),
+            ("extensions/../../outside2.txt", "traversal"),
+            ("/absolute.txt", "absolute"),
+            (r"icons\..\escaped.txt", "traversal"),
+            (r"extensions\com.demo\..\..\escaped2.txt", "traversal"),
+        ] {
+            writer.start_file(name, opts).unwrap();
+            std::io::Write::write_all(&mut writer, content.as_bytes()).unwrap();
+        }
+        let cursor = writer.finish().unwrap();
+        let mut archive = zip::ZipArchive::new(cursor).unwrap();
+
+        stage_restore_archive(&mut archive, &app_data).unwrap();
+
+        assert_eq!(std::fs::read(app_data.join("restore.db")).unwrap(), b"new-db");
+        assert_eq!(
+            std::fs::read_to_string(app_data.join("restore_icons/nested/a.png")).unwrap(),
+            "icon"
+        );
+        assert_eq!(
+            std::fs::read_to_string(app_data.join("restore_extensions/.shared-storage.json"))
+                .unwrap(),
+            "new-shared"
+        );
+        for name in EXTENSION_STATE_FILES {
+            assert!(app_data.join("restore_extensions/com.demo").join(name).is_file());
+        }
+        assert!(app_data.join(".restore_pending").is_file());
+        assert!(!app_data.join("restore_extensions/com.demo/manifest.json").exists());
+        assert!(!app_data.join("restore_extensions/com.demo/.data").exists());
+        assert!(!app_data.join("restore_extensions/com.demo/node_modules").exists());
+        assert!(!app_data.join("restore_extensions/com.demo/nested").exists());
+        assert!(!app_data.join("restore_extensions/.hidden").exists());
+        assert!(!app_data.join("restore_extensions/bad..id").exists());
+        assert!(!app_data.join("app.json").exists());
+        for escaped in ["outside.txt", "outside2.txt", "absolute.txt", "escaped.txt", "escaped2.txt"] {
+            assert!(!dir.path().join(escaped).exists(), "不得写出 {escaped}");
+        }
+    }
+
     /// macOS：速达「添加应用」选择 .app 包 → parse_dropped_path 解析
     /// 名称（包目录名）+ target（.app 目录本身）+ 图标（plutil 读 CFBundleIconFile、
     /// sips 转 PNG 落缓存）。拿系统自带 Safari 验证全链路（Info.plist 是二进制 plist，
@@ -5734,6 +6171,7 @@ mod tests {
             "app.db.bak-pre-migration",
             "restore.db",
             "restore_icons",
+            "restore_extensions",
             ".restore_pending",
             "logs",
             "updates",

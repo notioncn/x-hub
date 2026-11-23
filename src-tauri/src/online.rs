@@ -257,6 +257,9 @@ fn client(timeout_secs: u64) -> Result<reqwest::Client, String> {
 /// 刻意用「外网可达性」而非系统网络状态——内网（有局域网/网关但上不了外网）
 /// 会被系统报告为已联网，但访问不了在线服务；探活才是与需求对齐的判断。
 pub async fn check_connectivity() -> bool {
+    if crate::net::ensure_url_allowed(CONNECTIVITY_URL).is_err() {
+        return false;
+    }
     match client(3) {
         Ok(c) => match c.get(CONNECTIVITY_URL).send().await {
             Ok(resp) => resp.status().is_success(),
@@ -268,6 +271,7 @@ pub async fn check_connectivity() -> bool {
 
 /// 用经纬度请求 Open-Meteo 当前天气。
 pub async fn fetch_weather(lat: f64, lng: f64, city: &str) -> Result<WeatherCurrent, String> {
+    crate::net::ensure_online()?;
     let c = client(10)?;
     let resp = c
         .get(WEATHER_URL)
@@ -318,6 +322,7 @@ pub async fn geocode_city(name: &str) -> Result<GeoLocation, String> {
 
 /// fallback：Open-Meteo geocoding（取第一个结果，中文名匹配可能不可靠）。
 async fn geocode_remote(name: &str) -> Result<GeoLocation, String> {
+    crate::net::ensure_online()?;
     let c = client(10)?;
     let resp = c
         .get(GEOCODE_URL)
@@ -365,6 +370,7 @@ async fn geocode_remote(name: &str) -> Result<GeoLocation, String> {
 
 /// IP → 经纬度（HTTPS，一次性定位，结果本地固化）。
 pub async fn ip_locate() -> Result<GeoLocation, String> {
+    crate::net::ensure_online()?;
     let c = client(10)?;
     let resp = c
         .get(IP_LOCATE_URL)
@@ -414,6 +420,7 @@ fn parse_ip_location(body: &serde_json::Value) -> Result<GeoLocation, String> {
 
 /// hitokoto 随机名言（encode=json，免 key）。
 pub async fn fetch_quote() -> Result<Quote, String> {
+    crate::net::ensure_online()?;
     let c = client(8)?;
     let resp = c
         .get(QUOTE_URL)

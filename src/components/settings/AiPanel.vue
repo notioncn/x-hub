@@ -9,9 +9,10 @@
 // 首次打开只需外壳 + 当前大类的代码，切大类时才加载对应面板。
 import { computed, inject, onBeforeUnmount, onMounted, ref } from 'vue';
 import { listen, type UnlistenFn } from '@tauri-apps/api/event';
-import { isPlatformModel, isTauri, tauriApi, PLATFORM_ENTRY_NAME, type AccountStatus, type ChatModelConfig } from '../../api/tauri';
+import { isPlatformModel, isTauri, tauriApi, PLATFORM_ENTRY_NAME, type AccountStatus, type ChatModelConfig, type EmbeddingModelConfig } from '../../api/tauri';
 import AppSelect from '../AppSelect.vue';
 import AiProviders from '../AiProviders.vue';
+import MemoryPanel from './MemoryPanel.vue';
 import { useStore } from '../../stores/workbench';
 
 const showToast = inject<(msg: string) => void>('showToast', () => {})
@@ -196,6 +197,100 @@ async function saveAgentSettings(patch: Parameters<typeof store.setAgentSettings
   }
 }
 
+// ---- 记忆（M1）：AI 长期记忆的总开关 + embedding 模型配置 ----
+// 与「供应商」刻意不同：这里只有一条 embedding 模型，不是列表。
+// 向量空间由 (model, dim) 决定，同时挂多个 embedding 会让「哪条记忆该用哪个向量比」变成猜谜。
+// ⚠️ embedding_model 走专用命令读写，不经 saveConfig 整份提交（后端已登记
+//    BACKEND_MANAGED_FIELDS + merge_disk_authoritative）；前端若把它塞进 config 快照，
+//    worker 回填的真实 dim 就会被旧快照冲掉。
+const memoryEnabled = computed(() => store.state.config.memory_enabled !== false)
+
+async function onToggleMemory() {
+  const next = !memoryEnabled.value
+  await store.setMemoryEnabled(next)
+  showToast(next ? '已开启 AI 记忆' : '已关闭 AI 记忆（已有记忆保留，不再读写）')
+}
+
+const embModel = ref<EmbeddingModelConfig | null>(null)
+const embBusy = ref(false)
+// 表单态：与后端字段一一对应；api_key 空串 = 不改动已存的 Key（后端同口径）
+const embForm = ref({ name: '', base_url: '', model: '', dim: '', api_key: '' })
+
+const embStatusText = computed(() => {
+  if (!embModel.value) return '未配置：记忆仍可用，但按重要度与新近回落检索，语义相似度不可用'
+  const dim = embModel.value.dim
+  const dimText = dim ? `· ${dim} 维` : '· 维度待首次向量化后回填'
+  const keyText = embModel.value.has_api_key ? '已存 Key' : '未存 Key'
+  return `已配置 ${embModel.value.model}（${embModel.value.base_url}）${dimText}· ${keyText}`
+})
+
+async function loadEmbedding() {
+  if (!isTauri()) return
+  try {
+    embModel.value = await tauriApi.getEmbeddingModel()
+    if (embModel.value) {
+      embForm.value = {
+        name: embModel.value.name,
+        base_url: embModel.value.base_url,
+        model: embModel.value.model,
+        dim: embModel.value.dim ? String(embModel.value.dim) : '',
+        api_key: '',
+      }
+    }
+  } catch {
+    // 后端不可用（浏览器预览）时保持未配置态
+  }
+}
+
+async function saveEmbedding() {
+  if (!isTauri() || embBusy.value) return
+  const f = embForm.value
+  if (!f.model.trim() || !f.base_url.trim()) {
+    showToast('模型名与 Base URL 不能为空')
+    return
+  }
+  // dim 留空 = 交给后端在首次向量化后按实际返回回填；填了必须为正整数
+  const dimNum = f.dim.trim() ? Number(f.dim.trim()) : null
+  if (dimNum !== null && (!Number.isInteger(dimNum) || dimNum <= 0)) {
+    showToast('维度必须是正整数，或留空让系统自动回填')
+    return
+  }
+  embBusy.value = true
+  try {
+    embModel.value = await tauriApi.saveEmbeddingModel({
+      // id 由前端生成稳定值：它是钥匙串里的键位身份，改动就等于换了一把锁，
+      // 用户会看到「Key 明明填过却要重填」
+      id: embModel.value?.id || `embedding-${f.model.trim()}`,
+      name: f.name.trim() || f.model.trim(),
+      base_url: f.base_url.trim(),
+      model: f.model.trim(),
+      dim: dimNum,
+      api_key: f.api_key.trim(),
+      has_api_key: false,
+    })
+    embForm.value.api_key = ''
+    showToast('embedding 模型已保存')
+  } catch (e) {
+    showToast(`保存失败：${e instanceof Error ? e.message : String(e)}`)
+  } finally {
+    embBusy.value = false
+  }
+}
+
+async function clearEmbedding() {
+  if (!isTauri() || embBusy.value) return
+  embBusy.value = true
+  try {
+    embModel.value = await tauriApi.saveEmbeddingModel(null)
+    embForm.value = { name: '', base_url: '', model: '', dim: '', api_key: '' }
+    showToast('已清除 embedding 模型，记忆退回回落检索')
+  } catch {
+    showToast('清除失败，请重试')
+  } finally {
+    embBusy.value = false
+  }
+}
+
 // ---- 积分余额（自「账号」大类并入）：只读展示；兑换邀请码的入口仍在「账号」大类 ----
 const account = ref<AccountStatus | null>(null)
 const accountFailed = ref(false)
@@ -221,6 +316,8 @@ onMounted(async () => {
   } catch {
     accountFailed.value = true
   }
+  // embedding 模型（M1）：专用命令读取，不进 config 快照
+  await loadEmbedding()
   // 设置页开着时后台对账完成（启动 8s / 发送 400 自愈）：开关态跟随最新清单，
   // 不然会出现「配置里平台条目已被换血、开关还显示旧的开启数」
   unlistenModelsChanged = await listen('chat-models-changed', async () => {
@@ -405,6 +502,86 @@ onBeforeUnmount(() => {
     </div>
   </section>
 
+  <section id="sv-sec-memory" class="sv-sec" aria-label="记忆">
+    <h3 class="sv-sec-title">记忆</h3>
+
+    <div class="setting-row ap-platform">
+      <div class="setting-info">
+        <span class="setting-name">AI 长期记忆</span>
+        <span class="setting-desc">
+          开启后 AI 助手可用 recall_memory / save_memory 跨会话记住用户偏好与历史结论；
+          关闭后这两个工具不再下发，后台向量化停摆。已写入的记忆原样保留。
+        </span>
+      </div>
+      <button
+        class="toggle"
+        role="switch"
+        type="button"
+        :aria-checked="memoryEnabled"
+        :class="{ on: memoryEnabled }"
+        @click="onToggleMemory"
+      >
+        <span class="toggle-knob"></span>
+      </button>
+    </div>
+
+    <div class="setting-row">
+      <div class="setting-info">
+        <span class="setting-name">embedding 模型</span>
+        <span class="setting-desc">{{ embStatusText }}</span>
+      </div>
+    </div>
+
+    <!-- 不依赖向量也能用：未配置时语义层按重要度与新近回落，其余三层本就不用向量。
+         本地优先：Base URL 指向本机（Ollama / LM Studio 等回环地址）时无需开启联网功能；
+         远程 API 才需要在「功能 → 在线功能」里显式开启。 -->
+    <div v-if="memoryEnabled" class="ap-emb-form">
+      <label class="ap-emb-field">
+        <span class="ap-emb-label">显示名</span>
+        <input v-model="embForm.name" class="field-input" placeholder="如 本地 Ollama" />
+      </label>
+      <label class="ap-emb-field">
+        <span class="ap-emb-label">Base URL</span>
+        <input v-model="embForm.base_url" class="field-input" placeholder="http://127.0.0.1:11434/v1" />
+      </label>
+      <label class="ap-emb-field">
+        <span class="ap-emb-label">模型名</span>
+        <input v-model="embForm.model" class="field-input" placeholder="bge-m3" />
+      </label>
+      <label class="ap-emb-field">
+        <span class="ap-emb-label">维度</span>
+        <input v-model="embForm.dim" class="field-input" placeholder="留空自动回填" inputmode="numeric" />
+      </label>
+      <label class="ap-emb-field">
+        <span class="ap-emb-label">API Key</span>
+        <input v-model="embForm.api_key" type="password" class="field-input" :placeholder="embModel?.has_api_key ? '已保存，留空不改动' : '本地服务可留空'" />
+      </label>
+      <div class="ap-emb-actions">
+        <button class="ghost-btn ai-save-btn" :disabled="embBusy" @click="saveEmbedding">
+          {{ embBusy ? '保存中…' : '保存' }}
+        </button>
+        <button v-if="embModel" class="ghost-btn" :disabled="embBusy" @click="clearEmbedding">
+          清除
+        </button>
+      </div>
+    </div>
+
+    <!-- 记忆内容管理：这一屏是用户审视「AI 对我了解多少」的唯一入口，
+         所以开关关掉时也照样展示（关的是读写，不是销毁数据）——
+         否则用户关了开关就看不见残留数据，等于把隐私出口藏起来了 -->
+    <div class="setting-row">
+      <div class="setting-info">
+        <span class="setting-name">记忆内容</span>
+        <span class="setting-desc">
+          {{ memoryEnabled
+            ? 'AI 记住的内容都在这里，可逐条删除或全部清空。'
+            : '记忆已关闭，下列数据仍完整保留；重新开启即继续读写。' }}
+        </span>
+      </div>
+    </div>
+    <MemoryPanel />
+  </section>
+
   <section id="sv-sec-providers" class="sv-sec" aria-label="供应商">
     <h3 class="sv-sec-title">供应商</h3>
 
@@ -443,5 +620,26 @@ onBeforeUnmount(() => {
 /* 说明文字用满整行剩余宽度：不给 max-width（ch 单位对中文只有半个字宽，会把话提前截在半行处） */
 .ap-platform .setting-info {
   flex: 1;
+}
+/* embedding 表单（M1）：字段竖排，标签在上、输入在下，避免长 Base URL 把行挤变形 */
+.ap-emb-form {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  margin-top: 6px;
+}
+.ap-emb-field {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+.ap-emb-label {
+  font-size: 0.75rem;
+  opacity: 0.72;
+}
+.ap-emb-actions {
+  display: flex;
+  gap: 8px;
+  margin-top: 2px;
 }
 </style>

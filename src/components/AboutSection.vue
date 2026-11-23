@@ -3,6 +3,7 @@ import { inject, onMounted, ref } from 'vue'
 import { ExternalLink, RefreshCw } from 'lucide-vue-next'
 import { isTauri, tauriApi } from '../api/tauri'
 import { useStore } from '../stores/workbench'
+import { IS_MAC } from '../utils/platform'
 
 const store = useStore()
 const showToast = inject<(msg: string) => void>('showToast', () => {})
@@ -89,7 +90,7 @@ function onToggleAutoUpdate() {
     <div class="setting-row">
       <div class="setting-info">
         <span class="setting-name">自动检查更新</span>
-        <span class="setting-desc">启动后定期静默检查新版本，发现更新时弹窗提示，点「立即更新」后才开始下载，已下载的更新在下次启动时自动完成安装；关闭后不再自动检查与提醒，右侧「检查更新」按钮与更新弹窗里的操作不受此开关影响</span>
+        <span class="setting-desc">{{ IS_MAC ? '启动后定期静默检查新版本，发现更新时弹窗提示；macOS 仅提供「手动下载」，不会在应用内下载或安装更新；关闭后不再自动检查与提醒，右侧「检查更新」按钮不受影响' : '启动后定期静默检查新版本，发现更新时弹窗提示，点「立即更新」后才开始下载，已下载的更新在下次启动时自动完成安装；关闭后不再自动检查与提醒，右侧「检查更新」按钮与更新弹窗里的操作不受此开关影响' }}</span>
       </div>
       <button
         class="toggle"

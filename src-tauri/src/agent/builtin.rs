@@ -1389,6 +1389,10 @@ pub fn register_all(reg: &mut ToolRegistry) {
     reg.register(Box::new(DeleteSnippet));
     reg.register(Box::new(DeleteCountdown));
     reg.register(Box::new(LaunchResource));
+    // M1 记忆地基（追加在表尾）：tools 数组随每次请求下发，既有顺序不动，
+    // 新工具只往后加，避免已缓存前缀的模型请求白白失效
+    reg.register(Box::new(super::memory_tools::RecallMemory)); // 读
+    reg.register(Box::new(super::memory_tools::SaveMemory)); // 写
 }
 
 #[cfg(test)]
@@ -1402,11 +1406,36 @@ mod tests {
     }
 
     #[test]
-    fn registers_exactly_34_tools() {
+    fn registers_exactly_36_tools() {
         let r = reg();
-        assert_eq!(r.len(), 34, "§5 全量 30 个 + 0.9.0 create_subcategory + get_snippet + 扩展桥 2 个");
+        assert_eq!(
+            r.len(),
+            36,
+            "§5 全量 30 个 + 0.9.0 create_subcategory + get_snippet + 扩展桥 2 个 + M1 记忆 2 个"
+        );
         let read = r.available(crate::agent::approval::PermissionMode::ReadOnly).len();
-        assert_eq!(read, 15, "读 15 个（含扩展桥 extension_tool_list/call，静态 Read）");
+        assert_eq!(read, 16, "读 16 个（含扩展桥 extension_tool_list/call 静态 Read，M1 recall_memory）");
+    }
+
+    /// M1 记忆工具入表口径：追加在表尾，且档位正确（读 / 写）。
+    /// tools 数组随每次请求下发，顺序变动会让模型侧的前缀缓存白白失效。
+    #[test]
+    fn memory_tools_are_appended_at_tail_with_correct_levels() {
+        let r = reg();
+        let names: Vec<&str> = ["recall_memory", "save_memory"]
+            .iter()
+            .map(|n| r.get(n).expect(n).name())
+            .collect();
+        assert_eq!(names, ["recall_memory", "save_memory"]);
+        assert_eq!(r.get("recall_memory").unwrap().level(), Level::Read);
+        assert_eq!(r.get("save_memory").unwrap().level(), Level::Write);
+        // 表尾两个位置就是它们：确认是追加而非插入既有工具之间
+        let all: Vec<&str> = r
+            .available(crate::agent::approval::PermissionMode::Full)
+            .iter()
+            .map(|t| t.name())
+            .collect();
+        assert_eq!(&all[all.len() - 2..], &["recall_memory", "save_memory"][..]);
     }
 
     /// 「要不要查」的工具侧门控（2026-10-21 修「随便说什么都去翻笔记/待办」）。
@@ -1422,6 +1451,7 @@ mod tests {
             "list_countdowns", "get_stickies", "list_snippets", "get_snippet",
             "read_clipboard", "global_search", "get_weather", "get_setting",
             "extension_tool_list", "extension_tool_call",
+            "recall_memory", // M1：新读工具要一并受门控约束，不许绕过
         ];
         for name in reads {
             let d = r.get(name).expect(name).description();
@@ -1434,6 +1464,9 @@ mod tests {
         // 它们是最容易被拿来当兜底搜刮的（global_search 一次扫三个模块）
         assert!(r.get("global_search").unwrap().description().contains("与本地数据无关的对话不要调用"));
         assert!(r.get("extension_tool_call").unwrap().description().contains("没先调 extension_tool_list"));
+        // M1：recall_memory 与 global_search 同属「最容易顺手搜刮」的读工具，
+        // 必须显式点名无关对话不要调用，否则模型会把每句话都拿去翻一遍记忆
+        assert!(r.get("recall_memory").unwrap().description().contains("与用户既往情况无关的对话不要调用"));
     }
 
     /// 扩展桥的审批档位覆写：approval_for 按目标工具声明取档；宿主未就绪/目标不存在

@@ -246,13 +246,43 @@ function commitNoticeDuration() {
     })
 }
 
-// ---- 开机自启动已按用户要求移除（2026-10-31，macOS 移植版） ----
-// 原「注册表 Run 键 / LaunchAgent」方案与设置开关整体下线；后端启动时统一清理
-// 历史残留（见 lib.rs），防止出现「无 UI 可关」的僵尸自启动。
+// ---- 开机自启动 ----
+const runAtStartup = ref(false)
+const runStartupBusy = ref(false)
+/** 配置开着但系统注册丢失/被任务管理器禁用 —— UI 提示「已失效」而非默默显示开启 */
+const runStartupBroken = ref(false)
+
+async function refreshRunAtStartup() {
+  if (!isTauri()) return
+  try {
+    const st = await tauriApi.getRunAtStartup()
+    runAtStartup.value = st.enabled
+    runStartupBroken.value = st.configured && (!st.registered || st.os_disabled)
+  } catch {
+    runAtStartup.value = !!store.state.config.run_at_startup
+    runStartupBroken.value = false
+  }
+}
+
+async function toggleRunAtStartup() {
+  if (runStartupBusy.value) return
+  runStartupBusy.value = true
+  try {
+    await store.setRunAtStartup(!runAtStartup.value)
+    await refreshRunAtStartup()
+    showToast(runAtStartup.value ? '已开启开机自启动' : '已关闭开机自启动')
+  } catch (e) {
+    showToast(`设置失败：${String(e)}`)
+  } finally {
+    runStartupBusy.value = false
+  }
+}
 
 onMounted(async () => {
 
   if (!isTauri()) return
+
+  void refreshRunAtStartup()
 
   shortcut.value = normalizeShortcutDisplay(await tauriApi.getGlobalShortcut())
 
@@ -296,6 +326,25 @@ onMounted(async () => {
               />
               <span class="num-unit">秒</span>
             </div>
+          </div>
+          <div class="setting-row">
+            <div class="setting-info">
+              <span class="setting-name">开机自启动</span>
+              <span class="setting-desc">
+                <template v-if="runStartupBroken && store.state.config.run_at_startup">注册已失效（可能被任务管理器禁用或被清理），重新开关一次即可修复；登录后驻留托盘，不弹出主窗口</template>
+                <template v-else>登录后驻留系统托盘，不弹出主窗口；开始干活时全局快捷键一按即到</template>
+              </span>
+            </div>
+            <button
+              class="toggle"
+              :class="{ on: runAtStartup }"
+              role="switch"
+              :aria-checked="runAtStartup"
+              :disabled="runStartupBusy"
+              @click="toggleRunAtStartup"
+            >
+              <span class="toggle-knob"></span>
+            </button>
           </div>
         </section>
 

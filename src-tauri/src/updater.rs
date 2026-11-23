@@ -194,6 +194,7 @@ fn parse_manifest(bytes: &[u8]) -> Result<UpdateManifest, String> {
 
 /// 一次性拉取 URL 内容（字节），非 2xx 视为失败。
 async fn fetch_bytes(client: &reqwest::Client, url: &str) -> Result<Vec<u8>, String> {
+    crate::net::ensure_url_allowed(url)?;
     let resp = client
         .get(url)
         .send()
@@ -440,6 +441,9 @@ pub async fn download_update(
     app: tauri::AppHandle,
     version: String,
 ) -> Result<UpdateInfo, String> {
+    if !cfg!(target_os = "windows") {
+        return Err("macOS 请前往 https://github.com/dckxx/x-hub/releases 手动下载 DMG；已禁用应用内自动下载与安装。".into());
+    }
     // 互斥进入：慢链路下载会持续数分钟，期间重复触发只会截断重下
     if DOWNLOAD_IN_FLIGHT
         .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
@@ -530,6 +534,7 @@ pub async fn download_update(
             }
         }
 
+        crate::net::ensure_url_allowed(&url)?;
         let mut request = client.get(&url);
         if offset > 0 {
             request = request.header("Range", format!("bytes={offset}-"));
@@ -702,6 +707,9 @@ pub async fn download_update(
 pub fn get_update_status(app: tauri::AppHandle) -> Result<UpdateInfo, String> {
     let current = current_version(&app);
     let mut info = UpdateInfo::none(&current);
+    if !cfg!(target_os = "windows") {
+        return Ok(info);
+    }
     if let Some(pending) = read_pending() {
         info.available = true;
         info.version = pending.version;
@@ -755,6 +763,12 @@ fn read_pending() -> Option<PendingUpdate> {
 /// 另外每次进入先清理上次升级残留的 .old（此刻已无进程占用，可安全删）。
 /// 拉起走 `relaunch_app`（先释放 single-instance 互斥，见其注释）。
 pub fn apply_pending_update(app: &tauri::AppHandle, current_version: &str) {
+    if !cfg!(target_os = "windows") {
+        if read_pending().is_some() {
+            log::warn!("检测到 Windows 待更新包，macOS 已忽略；请从发布页手动安装 DMG");
+        }
+        return;
+    }
     // 清理上次自替换残留的 .old：升级时运行中进程的镜像被改名成了
     // exe.old，Windows 不允许删除运行中进程的镜像文件，当时必删失败；
     // 等到下一次启动它已无进程占用，这里统一清掉，避免 exe 目录长期躺着 .old
