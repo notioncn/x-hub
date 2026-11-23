@@ -5201,6 +5201,55 @@ pub fn delete_report_version(
     Ok(removed)
 }
 
+/// 报告章节生成的用量流水（M3-B）。
+///
+/// 抽成助手而不是三处内联：三个早退点的记录字段完全相同，只有 success / error /
+/// usage 不同。内联三份迟早会有一份忘记同步（比如给失败分支补了 error 却漏了另两支），
+/// 而「用量统计里某些失败行缺错误文本」这种不一致不会有任何报错。
+///
+/// `Ok(u)` 与 `Err((msg, Some(u)))` 的区别是**上游有没有返回 usage**：
+/// 空回复时调用是成功的（u 有值，只是正文为空），而请求失败时没有 u。
+/// 失败分支仍带 u 的话要用它——上游可能已经算了 prompt 就报错（如输出超长截断）。
+fn record_section_usage(
+    state: &DbState,
+    model: &crate::models::ChatModelConfig,
+    report_id: i64,
+    prompt_hint: &str,
+    reply: &str,
+    elapsed_ms: i64,
+    outcome: Result<crate::chat::ChatUsage, (&str, Option<crate::chat::ChatUsage>)>,
+) {
+    let (usage, success, error) = match &outcome {
+        Ok(u) => (*u, true, None),
+        Err((msg, Some(u))) => (*u, false, Some(*msg)),
+        Err((msg, None)) => (crate::chat::ChatUsage::default(), false, Some(*msg)),
+    };
+    let (u_final, is_est) = crate::repo::usage::usage_or_estimate(usage, reply, prompt_hint);
+    let Ok(conn) = state.0.lock() else {
+        // 锁异常只记日志：用量是观测，不该因为它让整次章节生成失败
+        log::warn!("报告 {report_id} 用量流水跳过：数据库锁异常");
+        return;
+    };
+    crate::repo::usage::record(
+        &conn,
+        &crate::repo::usage::UsageRecord {
+            caller: crate::repo::usage::CALLER_REPORT,
+            operation: crate::repo::usage::OP_SECTION,
+            model: model.model.clone(),
+            platform: crate::chat::is_platform_model(model),
+            session_id: None,
+            report_id: Some(report_id),
+            usage: u_final,
+            is_estimated: is_est,
+            rounds: 1,
+            duration_ms: elapsed_ms,
+            stream_mode: true,
+            success,
+            error: error.map(str::to_string),
+        },
+    );
+}
+
 /// 生成/改写单个章节（M2-B）：拼 prompt → 调模型 → 解析 → **核验引文** → 落库。
 ///
 /// 口径要点：
@@ -5213,6 +5262,7 @@ pub fn delete_report_version(
 ///   放在落库之后就没人会再去查了。
 /// - **质量不达标不静默重试**：把 issues 回给界面由用户决定，
 ///   自动修订只在 `report_max_revision_rounds > 0` 时做一轮。
+
 #[tauri::command]
 pub async fn generate_report_section(
     state: State<'_, DbState>,
@@ -5259,16 +5309,35 @@ pub async fn generate_report_section(
     log::info!("报告章节生成使用模型: {}（报告 {report_id} 章节 {section_id}）", model.model);
 
     // 4) 流式调用：正文逐块下发给界面
+    //
+    // 原来这里是 `stream_chat(...).await?`：`?` 会把失败直接抛给前端，
+    // 而那次调用已经真实消耗了 prompt token。改成 match 后先记流水再返回错误，
+    // 三个早退点（调用失败 / 空回复 / 正常）都留下一行。
     let mut reply = String::new();
     let chunk_sender = on_event.clone();
-    crate::chat::stream_chat(&model, &messages, &mut reply, |delta| {
+    let started = std::time::Instant::now();
+    let chat_result = crate::chat::stream_chat(&model, &messages, &mut reply, |delta| {
         chunk_sender
             .send(crate::chat::ChatStreamEvent::Chunk { content: delta })
             .map_err(|e| e.to_string())
     })
-    .await?;
-    if reply.trim().is_empty() {
-        return Err("模型未返回任何内容".into());
+    .await;
+    let elapsed_ms = started.elapsed().as_millis() as i64;
+    // 章节生成的提示文本就是整段 prompt（build_section_prompt 已把材料与指令合进一条 user 消息）
+    let prompt_hint = crate::repo::usage::prompt_text(&messages);
+    match chat_result {
+        Err(e) => {
+            record_section_usage(&state, &model, report_id, &prompt_hint, "", elapsed_ms, Err((&e, None)));
+            return Err(e);
+        }
+        Ok(u) if reply.trim().is_empty() => {
+            // 空回复：上游确实花了 prompt，这一行必须留（success=false）
+            record_section_usage(&state, &model, report_id, &prompt_hint, "", elapsed_ms, Err(("模型未返回任何内容", Some(u))));
+            return Err("模型未返回任何内容".into());
+        }
+        Ok(u) => {
+            record_section_usage(&state, &model, report_id, &prompt_hint, &reply, elapsed_ms, Ok(u));
+        }
     }
 
     // 5) 解析 + 核验（纯逻辑，可单测的部分都在 report_ai 里）
@@ -5852,8 +5921,63 @@ pub async fn consolidate_memory_session(
             created_at: String::new(),
         }];
         let mut reply = String::new();
+        let started = std::time::Instant::now();
         // 摘要是事实归纳不是创作：on_chunk 丢弃增量（调用方不需要流式看摘要过程）
-        if let Err(e) = crate::chat::stream_chat(&model, &messages, &mut reply, |_| Ok(())).await {
+        let chat_result =
+            crate::chat::stream_chat(&model, &messages, &mut reply, |_| Ok(())).await;
+        let elapsed_ms = started.elapsed().as_millis() as i64;
+
+        // M3-B 用量流水。三个早退点里只有**真的发过请求**的才记：
+        // 上面的 model_unavailable 是模型解析阶段就失败（没发出 HTTP），记它会让
+        // 「调用次数」虚高、且那一行没有任何上游消耗可言，与 parse_failed 这种
+        // 「花了 token 但没固化成」完全不是一回事。
+        // error 列写**人读文本**，不写稳定聚合码：M1-G 把 retained 的签名从
+        // `retained(reason)` 改成 `retained(code, reason)`，理由正是「自由文本会随措辞改动，
+        // 拿它当聚合 key 会把『模型调用失败』和『调用模型失败』分成两条统计」。
+        // 同一个道理反过来也成立：聚合码（model_call_failed / empty_content）是给
+        // memory_telemetry 用的机器码，塞进流水的 error 列就让这一列同时承担两种语义，
+        // 而别的调用点（用户中断 / 模型未返回任何内容）写的是人读文本。
+        // 稳定码已经在 telemetry 里了，流水不需要重复承载聚合职责。
+        let (success, err_text) = match &chat_result {
+            Err(e) => (false, Some(e.clone())),
+            Ok(_) if reply.trim().is_empty() => (false, Some("模型未返回任何内容".to_string())),
+            Ok(_) => (true, None),
+        };
+        let usage_raw = chat_result.as_ref().map(|u| *u).unwrap_or_default();
+        let (u_final, is_est) = crate::repo::usage::usage_or_estimate(
+            usage_raw,
+            &reply,
+            &crate::repo::usage::prompt_text(&messages),
+        );
+        if let Ok(conn) = state.0.lock() {
+            crate::repo::usage::record(
+                &conn,
+                &crate::repo::usage::UsageRecord {
+                    caller: crate::repo::usage::CALLER_MEMORY,
+                    operation: crate::repo::usage::OP_CONSOLIDATE,
+                    model: model.model.clone(),
+                    platform: crate::chat::is_platform_model(&model),
+                    // session_id 留空是**已知缺口**，不是疏忽：本函数的 session_id 是
+                    // 记忆会话的字符串键（working_memory.session_id 是 TEXT），
+                    // 而流水的 session_id 是 chat_sessions 的 INTEGER 内部 id，两者不同域。
+                    // 硬塞会把字符串 id 当成聊天 id，让「按会话查用量」把固化的消耗
+                    // 归到 id 恰好相同的**另一个**聊天会话上——那是比缺归因更糟的错误归因。
+                    // 要真正补上得给流水加一列 text 归因键，那属于表结构变更，留到
+                    // 确有「要知道是哪段对话的固化花了多少」的需求时再做，不现在猜。
+                    session_id: None,
+                    report_id: None,
+                    usage: u_final,
+                    is_estimated: is_est,
+                    rounds: 1,
+                    duration_ms: elapsed_ms,
+                    // 固化丢弃增量（on_chunk 是 |_| Ok(())），所以不是流式消费
+                    stream_mode: false,
+                    success,
+                    error: err_text,
+                },
+            );
+        }
+        if let Err(e) = chat_result {
             log::warn!("会话 {session_id} 固化保留 working：模型调用失败（{e}）");
             return Ok(retained("model_call_failed", &e));
         }
@@ -6431,6 +6555,36 @@ pub async fn send_chat_message(
                     send_error = Some("模型未返回任何内容".to_string());
                 }
             }
+
+            // M3-B 用量流水（每次模型调用一行，带归因）。
+            // 放在 `if let Some(usage)` **之外**：失败与空回复也要记一行——上游已经解析并
+            // 计费了 prompt，「这次调用花了多少」是真实发生的，漏记会让失败率与用量对不上账。
+            // 沿用 add_session_usage 的既有锁纪律：同一个持锁块内只碰 DB，不跨网络。
+            // 此处 usage 仍是外层的 Option<ChatUsage>：上面 `if let Some(usage) = &usage`
+            // 的遮蔽只在那个块内生效。
+            let (u_final, is_est) = crate::repo::usage::usage_or_estimate(
+                usage.unwrap_or_default(),
+                &reply,
+                &crate::repo::usage::prompt_text(&history),
+            );
+            crate::repo::usage::record(
+                &conn,
+                &crate::repo::usage::UsageRecord {
+                    caller: crate::repo::usage::CALLER_CHAT,
+                    operation: crate::repo::usage::OP_CHAT,
+                    model: model.model.clone(),
+                    platform: crate::chat::is_platform_model(&model),
+                    session_id: Some(session_id),
+                    report_id: None,
+                    usage: u_final,
+                    is_estimated: is_est,
+                    rounds: 1,
+                    duration_ms: elapsed_ms,
+                    stream_mode: true,
+                    success: send_error.is_none(),
+                    error: send_error.clone(),
+                },
+            );
         }
 
         if let Some(msg) = saved {
@@ -6602,6 +6756,14 @@ pub async fn send_agent_message(
         crate::agent::context::build_context(&conn, session_id).map_err(err_str)?
     };
 
+    // 用量估算要用的提示文本在 history 被 move 进回合循环**之前**算好带走。
+    // 放在这里而不是打点处再算：history 那时已经不在作用域内了。
+    // 成本是一次与上下文等大的字符串拼接，相对一次模型调用可忽略。
+    // 它只在「上游没返回 usage」时才真的被读（见 usage_or_estimate 的判据），
+    // 真值路径白算一次——但提前判断需要 art.usage，而那要回合结束才有，
+    // 所以这个浪费是结构性的，不是疏漏。
+    let history_prompt = crate::repo::usage::prompt_text(&history);
+
     // 4) 运行时：中断旗标 + 三个实现体（模型调用 / 审批 / 事件转发）
     // 开工即告知前端 turn_id：停止键立刻可用（不必等首个工具事件才知道 id）。
     // 先发再登记：发送失败（前端窗口已销毁）直接早退——若先 register_turn 再失败，
@@ -6721,6 +6883,47 @@ pub async fn send_agent_message(
                     started.elapsed().as_millis() as i64,
                 );
                 let _ = chat::touch_session(&conn, session_id);
+
+                // M3-B 用量流水：agent 一回合记**一行**（rounds 存真实轮数）。
+                // 逐次模型调用的粒度拿不到——AgentStreamInvoke::invoke 里没有 conn，
+                // 而把 conn 穿透进 async 调用链会破坏「guard 绝不跨 await」的锁纪律
+                // （见 repo/usage.rs 模块头与 embedding.rs:54）。
+                // 估算口径的局限如实记录：需要估算时（上游不支持 include_usage）
+                // prompt_text(&history) 只是**首轮**上下文，而多轮循环每轮都带
+                // 完整历史重发，所以估算值会系统性偏低。真值路径不受影响
+                // （art.usage 是各轮 accumulate 的和）。rounds 字段让界面能看出
+                // 这一行背后是几轮，不至于把「一轮 200 token」误读成「整回合 200」。
+                let (u_final, is_est) = crate::repo::usage::usage_or_estimate(
+                    usage,
+                    &partial_buf.lock().map(|b| b.clone()).unwrap_or_default(),
+                    &history_prompt,
+                );
+                crate::repo::usage::record(
+                    &conn,
+                    &crate::repo::usage::UsageRecord {
+                        caller: crate::repo::usage::CALLER_CHAT,
+                        operation: crate::repo::usage::OP_AGENT,
+                        model: model.model.clone(),
+                        platform: crate::chat::is_platform_model(&model),
+                        session_id: Some(session_id),
+                        report_id: None,
+                        usage: u_final,
+                        is_estimated: is_est,
+                        rounds: art.rounds.max(1) as i64,
+                        duration_ms: started.elapsed().as_millis() as i64,
+                        stream_mode: true,
+                        // 中断不是成功：art.interrupted 是既有字段，语义就是
+                        // 「用户中断，已执行的操作不回滚」。记成 success=true 会让
+                        // 界面的失败率把中断排除在外，而用户点停止造成的半途而废
+                        // 恰恰是他最想知道「这轮花了多少却没得到完整答复」的场景。
+                        success: !art.interrupted,
+                        error: if art.interrupted {
+                            Some("用户中断".into())
+                        } else {
+                            None
+                        },
+                    },
+                );
             }
             let conn = state.0.lock().map_err(|e| e.to_string())?;
             let updated = chat::get_session(&conn, session_id).map_err(err_str)?;
@@ -6747,10 +6950,37 @@ pub async fn send_agent_message(
         Err((e, art)) => {
             // 已执行的写入照常广播刷新（见 broadcast_domains 注释）；过程消息按既有口径不落库
             broadcast_domains(&art.domains);
+            // M3-B 失败也要记一行：回合中途报错（模型不可用、工具审批拒绝、
+            // 第 N 轮网络失败）时，前面几轮已经真实消耗了 token。漏记这一行，
+            // 「失败率」与「用量」就永远对不上——而排查「为什么这个月额度掉得比预期快」
+            // 恰恰最需要看到这些看不见的消耗。
+            let partial = partial_buf.lock().map(|b| b.clone()).unwrap_or_default();
+            let (u_final, is_est) =
+                crate::repo::usage::usage_or_estimate(art.usage, &partial, &history_prompt);
+            let conn = state.0.lock().map_err(|e| e.to_string())?;
+            crate::repo::usage::record(
+                &conn,
+                &crate::repo::usage::UsageRecord {
+                    caller: crate::repo::usage::CALLER_CHAT,
+                    operation: crate::repo::usage::OP_AGENT,
+                    model: model.model.clone(),
+                    platform: crate::chat::is_platform_model(&model),
+                    session_id: Some(session_id),
+                    report_id: None,
+                    usage: u_final,
+                    is_estimated: is_est,
+                    rounds: art.rounds.max(1) as i64,
+                    duration_ms: started.elapsed().as_millis() as i64,
+                    stream_mode: true,
+                    success: false,
+                    error: Some(e.clone()),
+                },
+            );
+            drop(conn);
             on_event
                 .send(crate::chat::ChatStreamEvent::Error {
                     message: e,
-                    partial: partial_buf.lock().map(|b| b.clone()).unwrap_or_default(),
+                    partial,
                 })
                 .map_err(|e2| e2.to_string())?;
         }
@@ -6863,6 +7093,9 @@ fn resolve_note_ai_model(models: &[ChatModelConfig], preferred: &str) -> Result<
 
 #[tauri::command]
 pub async fn ai_transform_note(
+    // 用量流水要写库，所以补 DbState。Tauri 的 State 由框架注入、前端不传，
+    // 因此 `invoke('ai_transform_note', { content, onEvent })` 的调用形态不变。
+    state: State<'_, DbState>,
     content: String,
     on_event: tauri::ipc::Channel<crate::chat::ChatStreamEvent>,
 ) -> Result<String, String> {
@@ -6907,17 +7140,150 @@ pub async fn ai_transform_note(
 
     let mut reply = String::new();
     let chunk_sender = on_event.clone();
-    crate::chat::stream_chat(&model, &[message], &mut reply, |delta| {
+    let started = std::time::Instant::now();
+    // 提示文本就是整段 instruction + 笔记全文。数组先绑定再两处借用：
+    // 直接写 &[message] 两次会把 message move 进第一个字面量（笔记正文可能几十 KB，
+    // 克隆一份纯属浪费）。
+    let msgs = [message];
+    let prompt_hint = crate::repo::usage::prompt_text(&msgs);
+    let chat_result = crate::chat::stream_chat(&model, &msgs, &mut reply, |delta| {
         chunk_sender
             .send(crate::chat::ChatStreamEvent::Chunk { content: delta })
             .map_err(|e| e.to_string())
     })
-    .await?;
+    .await;
+    let elapsed_ms = started.elapsed().as_millis() as i64;
 
+    // M3-B 用量流水。笔记整理是「无会话、不落库」的一次性调用，所以 session_id=None；
+    // 但它仍然消耗 token，漏记会让「用量对不上账」——用户看得见 AI 整理花了额度，
+    // 却在统计里找不到这一笔。
+    let (success, error, usage_raw) = match &chat_result {
+        Ok(u) if reply.trim().is_empty() => (false, Some("模型未返回任何内容".to_string()), *u),
+        Ok(u) => (true, None, *u),
+        Err(e) => (false, Some(e.clone()), crate::chat::ChatUsage::default()),
+    };
+    let (u_final, is_est) =
+        crate::repo::usage::usage_or_estimate(usage_raw, &reply, &prompt_hint);
+    // 锁异常只记日志、不用 `?`：用量是观测，不该因为它让整次笔记整理失败
+    // （与 record_section_usage 同一口径，见该函数的注释）。
+    if let Ok(conn) = state.0.lock() {
+        crate::repo::usage::record(
+            &conn,
+            &crate::repo::usage::UsageRecord {
+                caller: crate::repo::usage::CALLER_CHAT,
+                operation: crate::repo::usage::OP_NOTE_TRANSFORM,
+                model: model.model.clone(),
+                platform: crate::chat::is_platform_model(&model),
+                session_id: None,
+                report_id: None,
+                usage: u_final,
+                is_estimated: is_est,
+                rounds: 1,
+                duration_ms: elapsed_ms,
+                stream_mode: true,
+                success,
+                error,
+            },
+        );
+    }
+
+    chat_result?;
     if reply.trim().is_empty() {
         return Err("模型未返回任何内容".into());
     }
     Ok(reply)
+}
+
+// ---------------------------------------------------------------------------
+// AI 用量观测（M3-C）
+// ---------------------------------------------------------------------------
+//
+// 只做**读聚合 + 清理**。不在此处做成本估算：底座没有可靠的模型价格来源
+// （Oracle 硬编码 25 个模型单价，而底座是多供应商 + 平台负载切换，清单由服务端下发），
+// 「算出来的钱」比「没算」更危险——用户会拿它做决策。见 db.rs::migrate_usage 差异 3。
+
+/// 用量统计的完整一屏：总量 + 三个分布 + 趋势。
+///
+/// **实现全部在 `repo::usage::overview`**，命令层只做取锁与转错误。
+/// 理由不是「分层好看」：命令需要 `State`，而底座没有任何测试能构造 AppHandle/State
+///（M3-B 已查实），所以口径正确性写在命令层就**测不到**。
+/// 本文件初版正是在这里直接调了五个查询、且 trend 走了 `daily_trend(days)` 入口，
+/// 造成「days=None 时总量是全部时间、趋势图只有近 30 天」——没有任何测试变红，
+/// 只能等用户在界面上发现两张表数对不上。下沉后同一处错误会被
+/// `overview_trend_and_summary_share_one_range` 直接抓住（已用变异验证）。
+#[tauri::command]
+pub fn get_usage_overview(
+    state: State<'_, DbState>,
+    days: Option<i64>,
+) -> Result<crate::repo::usage::Overview, String> {
+    let conn = state.0.lock().map_err(|_| "数据库锁异常")?;
+    crate::repo::usage::overview(&conn, days)
+}
+
+/// 明细分页（带过滤）。
+#[tauri::command]
+pub fn list_usage_detail(
+    state: State<'_, DbState>,
+    days: Option<i64>,
+    caller: Option<String>,
+    operation: Option<String>,
+    model: Option<String>,
+    billing: Option<String>,
+    session_id: Option<i64>,
+    only_failed: Option<bool>,
+    limit: Option<i64>,
+    offset: Option<i64>,
+) -> Result<crate::repo::usage::DetailPage, String> {
+    let range = crate::repo::usage::Range::from_days(days);
+    // 空字符串按「不过滤」处理：前端的选择框在「全部」选项上通常回传 ""，
+    // 若当成字面量条件去匹配，用户会看到「选了全部反而一条都没有」。
+    let opt = |v: Option<String>| v.filter(|s| !s.trim().is_empty());
+    let f = crate::repo::usage::Filter {
+        caller: opt(caller),
+        operation: opt(operation),
+        model: opt(model),
+        billing: opt(billing),
+        session_id,
+        only_failed: only_failed.unwrap_or(false),
+    };
+    let conn = state.0.lock().map_err(|_| "数据库锁异常")?;
+    crate::repo::usage::detail(&conn, &f, range, limit, offset).map_err(err_str)
+}
+
+/// 清理用量流水。
+///
+/// `keep_days`：保留最近多少天；`None` 或 `0` = 用默认保留期（180 天）。
+/// 负数按默认处理（与 M1-E 的保留天数同一口径：脏输入修正而不是弹错误）。
+///
+/// **默认 180 天的含义**：它不是「半年比较合理」这种审美判断，而是一个功能边界——
+/// 面板的趋势图最长 365 天（`TREND_DAYS_MAX`），而流水的真正用途是
+/// 「回看这段时间 AI 花了多少」；180 天足够覆盖一次月度复盘到季度复盘的跨度，
+/// 同时把表控制在千级（按每天几十次调用算）而不是无限增长。
+/// 真要更长，用户显式传 keep_days 即可——**默认值该保守，能力不该保守**。
+///
+/// 返回实删条数：用户点清理时要知道清掉了多少，
+/// 与 `clear_all`（M1）、版本恢复（M2）同一口径——只说「已清理」是不诚实的。
+#[tauri::command]
+pub fn prune_usage(
+    state: State<'_, DbState>,
+    keep_days: Option<i64>,
+) -> Result<i64, String> {
+    let days = keep_days.unwrap_or(0).max(0);
+    // 0 / None / 负数都走默认保留期；days>=1 由这一行保证，下面的 `days - 1` 不会变负
+    let days = if days == 0 {
+        crate::repo::usage::PRUNE_KEEP_DAYS_DEFAULT
+    } else {
+        days
+    };
+    // 边界**复用 Range::last_days** 而不是在命令层另算一遍：
+    // 清理的起点与趋势图的日界线必须是同一套本地时区日历日语义。
+    // 两处各写一份的后果是——用户在趋势里看见「近 7 天」有数据，
+    // 一按清理就把那天删掉一半，或者反过来该清的没清掉，而两边都「各自正确」。
+    let range = crate::repo::usage::Range::last_days(days);
+    let conn = state.0.lock().map_err(|_| "数据库锁异常")?;
+    let removed = crate::repo::usage::prune(&conn, range.start_ms).map_err(err_str)?;
+    log::info!("用量流水清理：保留近 {days} 天，实删 {removed} 条");
+    Ok(removed)
 }
 
 // ---------- 剪贴板历史 ----------

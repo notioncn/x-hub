@@ -1443,6 +1443,88 @@ export interface TelemetryAggregate {
   lastAt: string | null
 }
 
+// ---- AI 用量观测（M3）----
+//
+// 字段名与 Rust 侧 `repo/usage.rs` 的 serde(rename_all = "camelCase") 逐一对应。
+// 这里手抄一份类型是底座的既有做法（TS 无法 import Rust 枚举），
+// 与 MemoryTargetIssue 那套同性质——那边靠后端一条字面串测试守住 key 口径，
+// 这边的风险更低：只有字段名、没有需要双边对齐的枚举值集合。
+
+/** 一段时间的总量。totalTokens = input + output，**不含** cache/reasoning
+ *  （那两个是子集，加进去会把同一批 token 算两遍）。 */
+export interface UsageSummary {
+  calls: number
+  inputTokens: number
+  outputTokens: number
+  cacheReadTokens: number
+  reasoningTokens: number
+  totalTokens: number
+  /** 估算行贡献的 token 数：用户该看得出这份统计里有多少不是真值 */
+  estimatedTokens: number
+  estimatedCalls: number
+  failedCalls: number
+}
+
+/** 一个分组维度的聚合（模型 / caller / 计费方式 / 日期） */
+export interface UsageBreakdownRow {
+  /** 分组键：模型名、caller、'byok'|'platform'，或日期 YYYY-MM-DD */
+  key: string
+  calls: number
+  inputTokens: number
+  outputTokens: number
+  totalTokens: number
+  failedCalls: number
+}
+
+/** 用量面板的一屏数据（后端 get_usage_overview） */
+export interface UsageOverview {
+  summary: UsageSummary
+  byModel: UsageBreakdownRow[]
+  byCaller: UsageBreakdownRow[]
+  byBilling: UsageBreakdownRow[]
+  trend: UsageBreakdownRow[]
+  /** 流水总条数，**不随 days 过滤变化**（用户切时间范围时该仍看得见历史总量） */
+  totalRows: number
+  /** 实际生效的天数：0 = 全部时间；正数 = 夹取后的真实天数（传 9999 会回 365） */
+  daysApplied: number
+}
+
+/** 一条用量流水明细 */
+export interface UsageRow {
+  id: number
+  callUid: string
+  /** epoch 毫秒 */
+  ts: number
+  caller: string
+  operation: string
+  model: string
+  billing: 'byok' | 'platform'
+  /** 对话类归因的会话 id；null = 非会话（笔记整理 / 固化 / embedding 都是 null） */
+  sessionId: number | null
+  /** 报告类归因；null = 非报告 */
+  reportId: number | null
+  inputTokens: number
+  outputTokens: number
+  cacheReadTokens: number
+  reasoningTokens: number
+  totalTokens: number
+  /** true = 上游没返回 usage、token 数是本地按字符估的 */
+  isEstimated: boolean
+  rounds: number
+  durationMs: number
+  streamMode: boolean
+  success: boolean
+  error: string | null
+}
+
+/** 明细分页结果 */
+export interface UsageDetailPage {
+  rows: UsageRow[]
+  total: number
+  limit: number
+  offset: number
+}
+
 /** 会话固化的返回（后端 consolidate_memory_session） */
 export interface ConsolidationResult {
   /** null = 真的固化了；否则是跳过原因 */
@@ -2251,6 +2333,55 @@ export const tauriApi = {
     invoke<{ aggregates: TelemetryAggregate[]; recent: TelemetryRecord[] }>('get_memory_telemetry', {
       limit: limit ?? null,
     }),
+
+  // ---- AI 用量观测（M3）----
+  /**
+   * 用量一屏：总量 + 按模型/caller/计费方式的分布 + 按日趋势。
+   *
+   * 一次回传而不是四个请求：这四个区在界面上永远同时出现，分四次 invoke 会
+   * 四次读库、四次往返，而且**四次之间用户可能又用了一次 AI**，
+   * 于是「按模型求和 ≠ 总量」会随机出现——看起来像统计有 bug。
+   *
+   * `days`：undefined 或 0 = 全部时间；正数 = 近 N 天（上限 365，超出后端夹取
+   * 并通过 daysApplied 回显真实口径）。
+   */
+  getUsageOverview: (days?: number) =>
+    invoke<UsageOverview>('get_usage_overview', { days: days ?? null }),
+  /**
+   * 明细分页。空字符串的过滤条件按「不过滤」处理（后端会过滤掉空白值），
+   * 所以「全部」选项可以直接传 ''。
+   */
+  listUsageDetail: (opts?: {
+    days?: number
+    caller?: string
+    operation?: string
+    model?: string
+    billing?: string
+    sessionId?: number
+    onlyFailed?: boolean
+    limit?: number
+    offset?: number
+  }) =>
+    invoke<UsageDetailPage>('list_usage_detail', {
+      days: opts?.days ?? null,
+      caller: opts?.caller ?? null,
+      operation: opts?.operation ?? null,
+      model: opts?.model ?? null,
+      billing: opts?.billing ?? null,
+      sessionId: opts?.sessionId ?? null,
+      onlyFailed: opts?.onlyFailed ?? null,
+      limit: opts?.limit ?? null,
+      offset: opts?.offset ?? null,
+    }),
+  /**
+   * 清理用量流水，返回**实删条数**。
+   *
+   * keepDays：undefined / 0 = 用默认保留期（180 天）；正数 = 保留近 N 天。
+   * 回传实删数而不是「已清理」：用户点清理时要知道清掉了多少
+   * （与记忆 clear_all、版本恢复同一口径）。
+   */
+  pruneUsage: (keepDays?: number) =>
+    invoke<number>('prune_usage', { keepDays: keepDays ?? null }),
 
   // ---- AI 报告（M2）----
   createReport: (title: string, template: string, config?: unknown, materials?: unknown) =>

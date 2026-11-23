@@ -26,7 +26,11 @@
 const CN_STOP_CHARS: &str = "的了是在有和与及对为不也就都而被让把这那它他她我你您们吗呢吧啊哦嗯么地得着过如何要能可以到来会个些种请给将所其又再还";
 
 /// CJK 基本区 + 扩展 A 区（对齐 Oracle 的 `\u4e00-\u9fff\u3400-\u4dbf`）。
-fn is_cjk(ch: char) -> bool {
+///
+/// `pub(crate)` 而不只是本模块私有：`repo::usage::estimate_tokens` 要复用同一份区间判定。
+/// 两处各写一份迟早漂移，而漂移的后果是「相关性判定里的中文」与「token 估算里的中文」
+/// 不再是同一个概念——那是最难查的那种不一致（两边各自都自洽，只有对照才看得出来）。
+pub(crate) fn is_cjk(ch: char) -> bool {
     let u = ch as u32;
     (0x4e00..=0x9fff).contains(&u) || (0x3400..=0x4dbf).contains(&u)
 }

@@ -13,6 +13,7 @@ import { isPlatformModel, isTauri, tauriApi, PLATFORM_ENTRY_NAME, type AccountSt
 import AppSelect from '../AppSelect.vue';
 import AiProviders from '../AiProviders.vue';
 import MemoryPanel from './MemoryPanel.vue';
+import UsagePanel from './UsagePanel.vue';
 import { useStore } from '../../stores/workbench';
 
 const showToast = inject<(msg: string) => void>('showToast', () => {})
@@ -529,6 +530,21 @@ onBeforeUnmount(() => {
         </span>
       </div>
     </div>
+
+    <!-- 用量观测（M3-C）：与上面的剩余积分刻意同屏——「还剩多少」和「都花在哪了」
+         是同一个问题的两半，分在两个大类里用户就得自己来回对。
+         这个 setting-row 是给它进设置搜索索引用的（见 gen-settings-index.mjs：
+         索引从模板里提取 setting-name 文本），漏了它就搜不到「用量 / AI 用量」。 -->
+    <div class="setting-row">
+      <div class="setting-info">
+        <span class="setting-name">AI 用量</span>
+        <span class="setting-desc">
+          每次模型调用的本地记录：用了哪个模型、走平台额度还是自备 Key、属于哪次对话或报告。
+          可按近 7 / 30 / 90 天查看逐日趋势，也可清理较早记录。
+        </span>
+      </div>
+    </div>
+    <UsagePanel />
   </section>
 
   <section id="sv-sec-memory" class="sv-sec" aria-label="记忆">

@@ -743,6 +743,8 @@ fn migrate(conn: &Connection) -> Result<()> {
     migrate_memory(conn)?;
     migrate_report(conn)?;
 
+    migrate_usage(conn)?;
+
     Ok(())
 }
 
@@ -932,6 +934,81 @@ fn migrate_memory(conn: &Connection) -> Result<()> {
             last_error TEXT
         );
         CREATE INDEX IF NOT EXISTS idx_embedding_job_created ON embedding_job(created_at);
+        ",
+    )?;
+    Ok(())
+}
+
+/// AI 用量流水（M3-A）：每次模型调用一行的观测数据。
+///
+/// ## 为什么不建 credit 表（用户已确认的范围）
+///
+/// ClawclAI 有一套本地积分账本（`credit-ledger.ts` 648 行 + `billing-policy.ts` 133 行），
+/// 但**底座不需要它**：平台额度的权威在服务端（`account.rs::credit_total/remaining` 来自 `/me`，
+/// 429 `insufficient_credits` 由服务端判定），本地再建一套就是第二个真相源。
+///
+/// 更决定性的事实是：**Oracle 那套账本在生产库里根本不工作**。穷尽搜索
+/// （schema.sql 799 行 / 41 张表、migrate.ts 迁移链、ensureEmbeddingMetadataSchema）后确认
+/// `token_usage` / `credit_account` / `credit_ledger` 三张表**都没有建表语句**，
+/// 只有 `tests/unit/p4b-helpers.ts` 建了。而生产代码在读写它们：
+/// `index.ts:115` 装配 `billingPolicy` → `authorize` → `SELECT * FROM credit_account`；
+/// `registerTokenUsageIpc` → `SUM(...) FROM token_usage`；
+/// `embedding-service.ts:247` 的 INSERT 被**空 try/catch 吞掉**
+/// （注释 `Token accounting must never break embedding or search`）。
+/// ⇒ 真实运行时必然 `no such table`，用量统计从来没真正落库过。
+/// 所以 Oracle 侧只能当**设计规格**，不是可运行基线；表结构按底座自己定。
+///
+/// ## 与 Oracle 表结构的四处刻意差异
+///
+/// 1. **`ts` 用 INTEGER epoch 毫秒**，不用 Oracle 的 TEXT ISO 串。底座的时间列
+///    （`sync_tombstones.deleted_at_ms`、`chat_sessions`）都是数值口径；且
+///    `date(timestamp,'localtime')` 对 TEXT 与 INTEGER 行为不同，混用会让「按天聚合」
+///    在跨版本时悄悄变结果。本表的按天聚合写成 `date(ts/1000,'unixepoch','localtime')`。
+/// 2. **多 `cache_read_tokens` / `reasoning_tokens` 两列**。Oracle 只有 prompt/completion，
+///    会把缓存命中与推理 token 全额算进消耗；底座的 `usage_from_json` 早已分离这四个维度，
+///    流水不该退化回去。
+/// 3. **不建 `estimated_cost` 列、不迁 `MODEL_PRICES`**。Oracle 的成本估算靠硬编码 25 个
+///    模型单价，而底座是多供应商 + 平台负载切换（清单由服务端下发、用户自备 Key 任意），
+///    硬编码表必然过时且覆盖不全；「算出来的钱」比「没算」更危险，用户会拿它做决策。
+///    Oracle 这个字段本来也是死的——生产两处 INSERT 都不写它，统计却去 SUM 它。
+/// 4. **`billing` 用 'byok' / 'platform' 而不是 Oracle 的 'managed'**：底座的既有词汇是
+///    「平台额度」（`PLATFORM_ENTRY_NAME` / 界面「积分」），引进 Oracle 的说法会让界面两套称呼。
+///
+/// `report_id` 保留（M2 报告已落地，生成消耗需归因）；Oracle 的 `capture_id` **不建**——
+/// capture 触发 AI 在本底座尚不存在，不建空列（Oracle 建了，然后连表都没建成）。
+///
+/// CHECK 只加在 `billing` 这个真正封闭的枚举上。`caller` / `operation` 会随功能扩展
+/// （M2-A 的教训：Oracle `report.template` 的 CHECK 是按过时注释写的，会拒掉 11 个合法模板）。
+fn migrate_usage(conn: &Connection) -> Result<()> {
+    conn.execute_batch(
+        "
+        CREATE TABLE IF NOT EXISTS token_usage (
+            id                INTEGER PRIMARY KEY,
+            call_uid          TEXT NOT NULL UNIQUE,      -- ULID：跨设备/备份合并时的稳定身份
+            ts                INTEGER NOT NULL,          -- epoch 毫秒
+            caller            TEXT NOT NULL,             -- chat-service / report-ai / memory-consolidate / embedding
+            operation         TEXT NOT NULL,             -- chat / agent / section-generate / consolidate / embed / rerank
+            model             TEXT NOT NULL,             -- 实际用的模型名（平台负载切换后的真值）
+            billing           TEXT NOT NULL DEFAULT 'byok'
+                                  CHECK(billing IN ('byok','platform')),
+            session_id        INTEGER,                   -- 对话类归因；NULL = 非会话
+            report_id         INTEGER,                   -- 报告类归因；NULL = 非报告
+            input_tokens      INTEGER NOT NULL DEFAULT 0,
+            output_tokens     INTEGER NOT NULL DEFAULT 0,
+            cache_read_tokens INTEGER NOT NULL DEFAULT 0,
+            reasoning_tokens  INTEGER NOT NULL DEFAULT 0,
+            total_tokens      INTEGER NOT NULL DEFAULT 0, -- 冗余列：四处聚合各自求和迟早漂，写时算好
+            is_estimated      INTEGER NOT NULL DEFAULT 0, -- 0=上游 usage 真值，1=本地按字符估算
+            rounds            INTEGER NOT NULL DEFAULT 1, -- agent 多轮循环的真实轮数
+            duration_ms       INTEGER NOT NULL DEFAULT 0,
+            stream_mode       INTEGER NOT NULL DEFAULT 0,
+            success           INTEGER NOT NULL DEFAULT 1,
+            error             TEXT                       -- 失败原因，写时截 500 字；成功行留 NULL
+        );
+        CREATE INDEX IF NOT EXISTS idx_token_usage_ts      ON token_usage(ts DESC);
+        CREATE INDEX IF NOT EXISTS idx_token_usage_caller  ON token_usage(caller, ts DESC);
+        CREATE INDEX IF NOT EXISTS idx_token_usage_model   ON token_usage(model, ts DESC);
+        CREATE INDEX IF NOT EXISTS idx_token_usage_session ON token_usage(session_id, ts DESC);
         ",
     )?;
     Ok(())

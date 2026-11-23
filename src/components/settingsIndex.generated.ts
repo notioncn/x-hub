@@ -23,6 +23,7 @@ export const SETTINGS_INDEX: SettingsIndexEntry[] = [
   { section: 'ai', title: 'AI 对话面板位置' },
   { section: 'credit', title: '使用 x-hub 平台额度' },
   { section: 'credit', title: 'AI 额度（积分）' },
+  { section: 'credit', title: 'AI 用量' },
   { section: 'memory', title: 'AI 长期记忆' },
   { section: 'memory', title: '允许 AI 学习新记忆' },
   { section: 'memory', title: '允许 AI 检索历史记忆' },

@@ -678,7 +678,11 @@ fn finish_tool_calls(acc: Vec<ToolCallAccum>) -> Vec<ToolCallRequest> {
 }
 
 /// 解析 OpenAI 兼容 usage 字段（含 DeepSeek 的 prompt_cache_hit_tokens 别名）
-fn usage_from_json(v: &Value) -> ChatUsage {
+///
+/// `pub(crate)` 供 M3 用量流水的真实端到端测试复用：**测试必须验生产那份解析**，
+/// 自己在测试里再写一遍 usage 解析的话，两边迟早漂，而漂了就意味着
+/// 「验收过的形状」与「线上实际吃的形状」不是同一个——那种验收没有意义。
+pub(crate) fn usage_from_json(v: &Value) -> ChatUsage {
     ChatUsage {
         input: v["prompt_tokens"].as_i64().unwrap_or(0),
         output: v["completion_tokens"].as_i64().unwrap_or(0),

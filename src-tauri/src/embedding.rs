@@ -117,8 +117,17 @@ async fn tick(app: &AppHandle) -> Result<usize, String> {
     let texts: Vec<String> = jobs.iter().map(|j| j.content.clone()).collect();
     let refs: Vec<&str> = texts.iter().map(String::as_str).collect();
 
+    let started = std::time::Instant::now();
+    // 估算值只在「上游确实解析了 input」的分支使用（成功 / 条数不符）；
+    // 网络层失败的分支传 0，见 record_usage 的注释。
+    let estimated_input = crate::repo::usage::estimate_tokens(&refs.join(""));
     match embed_texts(&refs, &model, api_key.as_deref()).await {
         Ok(vecs) if vecs.len() == jobs.len() => {
+            let dur = started.elapsed().as_millis() as i64;
+            let _ = with_db(app, |conn| {
+                record_usage(conn, &model, estimated_input, dur, None);
+                Ok(())
+            });
             for (job, vec) in jobs.iter().zip(vecs.iter()) {
                 let (id, mid) = (job.id.clone(), job.memory_id.clone());
                 let v = vec.clone();
@@ -144,6 +153,13 @@ async fn tick(app: &AppHandle) -> Result<usize, String> {
                 "count_mismatch",
             );
             let err = format!("返回条数不匹配：请求 {} 条，得到 {} 条", jobs.len(), vecs.len());
+            // 条数不符也是一次真实消耗（上游已解析了整个 input 才返回残缺结果），
+            // 所以批量层留一行失败记录并带上估算 token，再由 fail_batch 记降级重试的消耗。
+            let dur = started.elapsed().as_millis() as i64;
+            let _ = with_db(app, |conn| {
+                record_usage(conn, &model, estimated_input, dur, Some(&err));
+                Ok(())
+            });
             if let Err(e) = fail_batch(app, &jobs, &err).await {
                 log::warn!("embedding 失败记账出错：{e}");
             }
@@ -156,12 +172,82 @@ async fn tick(app: &AppHandle) -> Result<usize, String> {
                 crate::memory_telemetry::Status::Degraded,
                 "embed_request_failed",
             );
+            // 网络层失败传 0：连接被拒 / 超时时请求可能根本没到达服务端，
+            // 消耗未知。记一行 0 token 的失败行而不是不记，是为了让「调用次数」
+            // 与「失败率」能看见这批重试（它们往往是额度异常的真因），
+            // 同时不把没发生的消耗算进总量。
+            let dur = started.elapsed().as_millis() as i64;
+            let _ = with_db(app, |conn| {
+                record_usage(conn, &model, 0, dur, Some(&e));
+                Ok(())
+            });
             if let Err(e2) = fail_batch(app, &jobs, &e).await {
                 log::warn!("embedding 失败记账出错：{e2}");
             }
         }
     }
     Ok(jobs.len())
+}
+
+/// 把一次 embedding 请求记进用量流水（M3-B）。
+///
+/// **一次 HTTP 请求记一行，不按 job 逐条记**：`/embeddings` 的 `input` 是数组，
+/// 一批 N 条文本是一个请求。按 job 记会把一次调用虚构成 N 次，
+/// 界面的「调用次数」与上游账单就对不上（而这两个数本该能互相印证）。
+///
+/// **usage 一律是估算**（`is_estimated=true`）：`embed_texts` 的返回类型是
+/// `Vec<Vec<f32>>`，把上游的 `usage` 字段丢掉了。这里不假装拿到真值——
+/// 宁可如实标估算，让用户知道这份统计的精度。要成真值得改 `embed_texts` 的签名
+/// （它有 5 处调用点 + 2 个 `#[ignore]` 真实端到端），那是 M3 范围外的结构变更；
+/// 而 Oracle 侧的 embedding 打点同样是估算（`estimated ? 1 : 0`），口径并不落后。
+///
+/// `output_tokens` 恒为 0：embedding 没有补全，上游返回的就是 0。
+/// `total_tokens` 由 `repo::usage::record` 按 input+output 算，所以等于 input。
+///
+/// **token 量由调用方传入而不是本函数算**，因为「这次到底消耗了没有」只有调用点知道：
+/// - 成功 / 条数不符：上游确实解析了整个 input → 传估算值
+/// - 网络层失败（连接被拒、超时）：请求可能根本没到达服务端，消耗未知 → 传 0
+/// 一律填估算值会把没发生的消耗算进总量，而「用量比预期高」正是这套统计要回答的问题，
+/// 自己先把答案污染掉就没有意义了。chat 路径的失败行也是 0（`stream_chat` 返回 Err 时
+/// 没有 usage），两边口径由此保持一致。
+///
+/// `err` 为 Some 表示这次请求失败。失败也要记一行（哪怕 0 token）：
+/// 漏记会让「调用次数」与「失败率」都看不见这批重试，而它们往往是额度异常的真因。
+///
+/// **收 `&Connection` 而不是 `&AppHandle`**：底座没有任何测试能构造 AppHandle
+/// （全仓 grep 无先例），绑上去这段打点逻辑就永远测不到。调用方用既有的 `with_db`
+/// 包裹即可，锁纪律不变。
+fn record_usage(
+    conn: &rusqlite::Connection,
+    model: &EmbeddingModelConfig,
+    input_tokens: i64,
+    duration_ms: i64,
+    err: Option<&str>,
+) {
+    crate::repo::usage::record(
+        conn,
+        &crate::repo::usage::UsageRecord {
+            caller: crate::repo::usage::CALLER_EMBEDDING,
+            operation: crate::repo::usage::OP_EMBED,
+            model: model.model.clone(),
+            // embedding 模型是用户自己配的（钥匙串 Key），不存在平台额度那条路
+            platform: false,
+            session_id: None,
+            report_id: None,
+            usage: crate::chat::ChatUsage {
+                input: input_tokens.max(0),
+                output: 0,
+                cache_read: 0,
+                reasoning: 0,
+            },
+            is_estimated: true,
+            rounds: 1,
+            duration_ms,
+            stream_mode: false,
+            success: err.is_none(),
+            error: err.map(str::to_string),
+        },
+    );
 }
 
 /// 批量失败的处理：逐条降级重试一次。
@@ -176,8 +262,18 @@ async fn fail_batch(app: &AppHandle, jobs: &[mem::EmbeddingJob], err: &str) -> R
 
     let mut recovered_dim: Option<i64> = None;
     for job in jobs {
+        // 降级重试是**另一次真实 HTTP 请求**，不是批量请求的延续：不打点的话，
+        // 「批量失败 → 逐条成功」这条路上消耗的 token 一行都不留，
+        // 而这恰恰是提供商不支持 input 数组时的**常态路径**（本函数存在的理由）。
+        let single_started = std::time::Instant::now();
+        let single_input = crate::repo::usage::estimate_tokens(job.content.as_str());
         match embed_texts(&[job.content.as_str()], &model, api_key.as_deref()).await {
             Ok(mut vecs) if !vecs.is_empty() => {
+                let dur = single_started.elapsed().as_millis() as i64;
+                let _ = with_db(app, |conn| {
+                    record_usage(conn, &model, single_input, dur, None);
+                    Ok(())
+                });
                 let v = vecs.remove(0);
                 recovered_dim.get_or_insert(v.len() as i64);
                 let (id, mid) = (job.id.clone(), job.memory_id.clone());
@@ -186,8 +282,20 @@ async fn fail_batch(app: &AppHandle, jobs: &[mem::EmbeddingJob], err: &str) -> R
                     mem::mark_job_ready(conn, &id, &mid, &v, &m).map_err(|e| e.to_string())
                 });
             }
-            _ => {
-                // 单条也失败：交回 record_failures 统一计 attempts / 转 dead
+            other => {
+                // 单条也失败：传 0 token（不知是否到达服务端），但留一行失败记录
+                let msg = match &other {
+                    Err(e) => e.clone(),
+                    // Ok 但空结果：上游返回了 200 却没有向量，同样是残缺
+                    Ok(_) => "降级请求返回空结果".to_string(),
+                };
+                let dur = single_started.elapsed().as_millis() as i64;
+                let _ = with_db(app, |conn| {
+                    record_usage(conn, &model, 0, dur, Some(&msg));
+                    Ok(())
+                });
+                // 交回 record_failures 统一计 attempts / 转 dead（用外层批量错误文本，
+                // 保持既有行为：用户看到的是「为什么整批先失败了」而不是单条重试的错误）
                 record_failures(app, std::slice::from_ref(job), err).await?;
             }
         }
@@ -489,6 +597,144 @@ mod tests {
         }
         assert_eq!(out[0].clone().unwrap(), vec![1.0, 0.0]);
         assert_eq!(out[1].clone().unwrap(), vec![0.5, 0.25]);
+    }
+
+    // ------------------------------------------------------------- 用量打点
+
+    /// 一次批量请求只记**一行**，不按 job 逐条记。
+    ///
+    /// 这条断言守的是统计口径的正确性：`/embeddings` 的 `input` 是数组，一批 N 条
+    /// 是一个 HTTP 请求。按 job 记会把一次调用虚构成 N 次，界面的「调用次数」与
+    /// 上游账单就对不上——而这两个数本该能互相印证。
+    #[test]
+    fn record_usage_writes_one_row_per_request_not_per_job() {
+        let c = crate::db::init_in_memory().unwrap();
+        let m = model();
+        record_usage(&c, &m, 300, 42, None);
+        let s = crate::repo::usage::summary(&c, crate::repo::usage::Range::ALL).unwrap();
+        assert_eq!(s.calls, 1, "一次请求一行，不管 input 里几条文本");
+        assert_eq!(s.total_tokens, 300);
+        assert_eq!(s.estimated_calls, 1, "embedding 的 usage 一律是估算");
+        assert_eq!(s.failed_calls, 0);
+    }
+
+    /// 网络层失败记 0 token 但仍留一行。
+    ///
+    /// 两个方向都要断言：不记这一行，「失败率」就看不见这批重试（它们往往是额度
+    /// 异常的真因）；记了却填估算值，就把没发生的消耗算进总量。
+    #[test]
+    fn record_usage_network_failure_keeps_row_with_zero_tokens() {
+        let c = crate::db::init_in_memory().unwrap();
+        let m = model();
+        record_usage(&c, &m, 0, 7, Some("embedding 请求失败: connection refused"));
+        let s = crate::repo::usage::summary(&c, crate::repo::usage::Range::ALL).unwrap();
+        assert_eq!(s.calls, 1, "失败也要留一行");
+        assert_eq!(s.total_tokens, 0, "消耗未知就不能记估算值");
+        assert_eq!(s.failed_calls, 1);
+        let rows = crate::repo::usage::detail(
+            &c,
+            &crate::repo::usage::Filter::default(),
+            crate::repo::usage::Range::ALL,
+            None,
+            None,
+        )
+        .unwrap()
+        .rows;
+        assert_eq!(rows[0].caller, "embedding");
+        assert_eq!(rows[0].operation, "embed");
+        assert_eq!(rows[0].billing, "byok", "embedding 模型是用户自配 Key，不走平台额度");
+        assert_eq!(rows[0].output_tokens, 0, "embedding 没有补全");
+        assert_eq!(rows[0].stream_mode, false);
+        assert!(rows[0].error.as_deref().unwrap().contains("connection refused"));
+    }
+
+    /// 条数不符是**真实消耗**（上游解析了整个 input 才返回残缺结果），
+    /// 所以那个分支传估算值而不是 0。与网络层失败的差别就在这里。
+    #[test]
+    fn record_usage_count_mismatch_carries_estimated_tokens() {
+        let c = crate::db::init_in_memory().unwrap();
+        let m = model();
+        record_usage(&c, &m, 500, 9, Some("返回条数不匹配"));
+        let s = crate::repo::usage::summary(&c, crate::repo::usage::Range::ALL).unwrap();
+        assert_eq!(s.failed_calls, 1);
+        assert_eq!(s.total_tokens, 500, "上游确实解析了 input");
+    }
+
+    /// M3 真实端到端：一次**真实** embedding 请求后，用量流水里确实有一行。
+    ///
+    /// 为什么必须有真实测试而不是只靠上面三个单测：单测喂给 `record_usage` 的
+    /// token 数是**手写常量**，只能证明「传什么记什么」。中间的真实缝隙一个都盖不到：
+    /// - `refs.join("")` 拼出来的文本是否真的非空（拼成空串会让估算恒为 0，
+    ///   而统计看起来「一切正常、只是没用」）
+    /// - 真实模型返回后走哪个分支（成功 / 条数不符），即 `estimated_input` 到底有没有被用到
+    /// - `estimate_tokens` 对**真实记忆内容**（中英混排、含标点）算出的量级是否合理
+    ///   —— 全 0 或大到离谱都说明口径错了
+    #[test]
+    #[ignore = "需要本机 Ollama 真实服务"]
+    fn real_ollama_usage_row_is_written() {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let c = crate::db::init_in_memory().unwrap();
+        let m = EmbeddingModelConfig {
+            id: "emb-real".into(),
+            name: "真实模型".into(),
+            base_url: "http://127.0.0.1:11434/v1".into(),
+            model: "qwen3-embedding:0.6b".into(),
+            dim: None,
+            api_key: String::new(),
+            has_api_key: false,
+        };
+        // 用真实形态的记忆内容：中英混排 + 标点 + 一条较长的
+        let texts = [
+            "用户偏好用柱状图展示季度营收对比",
+            "项目部署走 GitHub Actions，产物上传到内网镜像仓 registry.example.com:5000",
+            "用户的妹妹叫小满，十岁，在读小学四年级",
+        ];
+        let refs: Vec<&str> = texts.iter().copied().collect();
+        let started = std::time::Instant::now();
+        let vecs = rt
+            .block_on(embed_texts(&refs, &m, None))
+            .expect("真实向量化应成功");
+        let dur = started.elapsed().as_millis() as i64;
+        assert_eq!(vecs.len(), texts.len());
+
+        // 复刻 worker 的打点调用形状（批量成功分支）
+        let estimated_input = crate::repo::usage::estimate_tokens(&refs.join(""));
+        record_usage(&c, &m, estimated_input, dur, None);
+
+        // 1) 一次请求一行，不管 input 里几条文本
+        let s = crate::repo::usage::summary(&c, crate::repo::usage::Range::ALL).unwrap();
+        assert_eq!(s.calls, 1, "批量请求必须只记一行");
+        assert_eq!(s.failed_calls, 0);
+        assert_eq!(s.estimated_calls, 1, "embedding 的 usage 一律是估算");
+
+        // 2) token 量级要合理：非 0、且与文本长度同阶
+        //    三条共约 60 字符（含 40 余个中文），按 cjk/1.5 + other/4 应在 30 上下
+        assert!(s.total_tokens > 0, "真实文本估算不该是 0，实际 {}", s.total_tokens);
+        assert!(
+            (15..120).contains(&s.total_tokens),
+            "量级异常（太小时拼接错了、太大时公式错了），实际 {}",
+            s.total_tokens
+        );
+        println!("真实 embedding 用量：input={} duration={}ms dim={}", s.total_tokens, dur, vecs[0].len());
+
+        // 3) 归因字段在真实路径上也对
+        let rows = crate::repo::usage::detail(
+            &c,
+            &crate::repo::usage::Filter::default(),
+            crate::repo::usage::Range::ALL,
+            None,
+            None,
+        )
+        .unwrap()
+        .rows;
+        assert_eq!(rows[0].model, "qwen3-embedding:0.6b", "记的是真模型名");
+        assert_eq!(rows[0].billing, "byok");
+        assert_eq!(rows[0].output_tokens, 0);
+        assert_eq!(rows[0].total_tokens, rows[0].input_tokens, "embedding 的 total 就是 input");
+        assert!(rows[0].duration_ms > 0, "真实请求耗时不该是 0");
     }
 
     /// 真实端到端（M1 验收）：打本机 Ollama 的 `/v1/embeddings`，走完
