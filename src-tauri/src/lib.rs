@@ -46,6 +46,8 @@ mod repo;
 mod runtime;
 mod search_window;
 mod secret;
+#[cfg(target_os = "macos")]
+mod scanner_mac;
 mod service;
 mod shortcut;
 pub mod signing;

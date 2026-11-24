@@ -3805,9 +3805,34 @@ pub async fn scan_installed_apps() -> Result<Vec<InstalledAppInfo>, String> {
         .collect())
 }
 
+/// 应用候选的收尾：按 target 去重（保留首个）、按名称排序、限量。
+///
+/// **平台无关**：Windows（PowerShell 枚举开始菜单）与 macOS（scanner_mac 枚举 .app 包）
+/// 共用这一段，保证同一批应用两个平台上顺序与条数一致。去重从各平台的解析循环里
+/// 抽到这里统一做——原先 Windows 在循环内 `seen.insert` 后才 push，语义就是「保留首个」，
+/// 与这里的 retain 等价，挪过来不改变行为。
+fn finalize_apps(mut apps: Vec<ScanCandidate>) -> Vec<ScanCandidate> {
+    let mut seen: std::collections::HashSet<String> = std::collections::HashSet::new();
+    apps.retain(|a| seen.insert(a.target.to_lowercase()));
+    apps.sort_by(|a, b| {
+        a.name.to_lowercase()
+            .cmp(&b.name.to_lowercase())
+            .then_with(|| a.target.cmp(&b.target))
+    });
+    const MAX_APPS: usize = 500;
+    if apps.len() > MAX_APPS {
+        apps.truncate(MAX_APPS);
+    }
+    log::info!("扫描已安装应用: 共 {} 个", apps.len());
+    apps
+}
+
 /// 单次 PowerShell 扫描开始菜单快捷方式（用户 + 公共）与 MSIX 打包应用，
-/// 输出 APP=<json> 行（name/target/iconSource），Rust 侧解析并二次去重、按名称排序、限量。
+/// 输出 APP=<json> 行（name/target/iconSource），Rust 侧解析后交 finalize_apps 收尾。
 /// 命名/路径等取值一律在 PS 内 Trim，中文经 UTF8 输出。
+///
+/// **仅 Windows**：macOS 的候选枚举在 `scanner_mac::scan_apps`（纯文件系统读 .app 包，
+/// 无 PowerShell）。两平台共用 finalize_apps 做去重/排序/限量，口径一致。
 ///
 /// 已不再扫注册表卸载项（2026-09-30 按需求去掉）：卸载项常把 DisplayIcon 指向
 /// 卸载器/维护程序，图标与名称噪音大。只保留开始菜单 `.lnk`（用户真正点得到的东西）。
@@ -3818,6 +3843,7 @@ pub async fn scan_installed_apps() -> Result<Vec<InstalledAppInfo>, String> {
 /// 目录、从 AppxManifest.xml 解析主程序 exe，供图标提取。开始菜单列表会自动排除
 /// 不上开始菜单的包内辅助程序；AppID 不允许含路径分隔符，防桌面 .lnk 路径撞「!」
 /// 误入。`Get-StartApps`/`Get-AppxPackage` 失败时该段静默为空，退化成原有行为。
+#[cfg(target_os = "windows")]
 fn scan_app_candidates() -> Result<Vec<ScanCandidate>, String> {
     let script = r#"
 $ErrorActionPreference = 'SilentlyContinue'
@@ -3902,7 +3928,6 @@ foreach ($a in $out) {
 
     let stdout = String::from_utf8_lossy(&output.stdout);
     let mut apps: Vec<ScanCandidate> = Vec::new();
-    let mut seen: std::collections::HashSet<String> = std::collections::HashSet::new();
     for line in stdout.lines() {
         let Some(json) = line.strip_prefix("APP=") else {
             continue;
@@ -3920,9 +3945,8 @@ foreach ($a in $out) {
         if name.is_empty() || target.is_empty() {
             continue;
         }
-        if !seen.insert(target.to_lowercase()) {
-            continue;
-        }
+        // 去重不在这里做：交给 finalize_apps 统一按 target 保留首个，
+        // 与原先循环内 `seen.insert` 后才 push 语义等价，且与 macOS 共用同一段。
         let icon_source = v
             .get("iconSource")
             .and_then(|x| x.as_str())
@@ -3935,17 +3959,18 @@ foreach ($a in $out) {
             icon_source,
         });
     }
-    apps.sort_by(|a, b| {
-        a.name.to_lowercase()
-            .cmp(&b.name.to_lowercase())
-            .then_with(|| a.target.cmp(&b.target))
-    });
-    const MAX_APPS: usize = 500;
-    if apps.len() > MAX_APPS {
-        apps.truncate(MAX_APPS);
-    }
-    log::info!("扫描已安装应用: 共 {} 个", apps.len());
-    Ok(apps)
+    Ok(finalize_apps(apps))
+}
+
+/// macOS 应用候选：枚举 /Applications 与 ~/Applications 的 .app 包（scanner_mac）。
+/// 图标源恒 None（mac 的 extract_icon_png 直接读 .app 内 icns，不需另给 exe）。
+#[cfg(target_os = "macos")]
+fn scan_app_candidates() -> Result<Vec<ScanCandidate>, String> {
+    let apps = crate::scanner_mac::scan_apps()
+        .into_iter()
+        .map(|(name, target, icon_source)| ScanCandidate { name, target, icon_source })
+        .collect();
+    Ok(finalize_apps(apps))
 }
 
 /// 批量提取程序图标：逐个复用 extract_app_icon_with_source（Shell COM 进程内提取，
@@ -4032,7 +4057,8 @@ pub struct DesktopEntry {
     pub icon: Option<String>,
     /// 展示用分类：`app` | `web` | `file` | `folder`（导入速达时 folder 归入 file 大类）
     pub kind: String,
-    /// 桌面上的快捷方式原始路径（仅 `.lnk`/`.url` 有；供「导入后清理桌面快捷方式」使用）
+    /// 桌面上的快捷方式原始路径（Windows 仅 `.lnk`/`.url`、macOS 仅 `.webloc` 有；
+    /// 供「导入后清理桌面快捷方式」使用，护栏见 delete_desktop_shortcuts）
     pub source: Option<String>,
 }
 
@@ -4080,9 +4106,44 @@ pub async fn scan_desktop() -> Result<Vec<DesktopEntry>, String> {
     Ok(entries)
 }
 
+/// 桌面候选的收尾：按 target 去重（保留首个）、按 kind 分组排序、限量。
+///
+/// **平台无关**：Windows（PowerShell 枚举 .lnk/.url）与 macOS（scanner_mac 枚举
+/// .app/.webloc）共用这一段，保证同一批桌面条目两个平台上顺序与条数一致。
+/// 去重从各平台解析循环里抽到这里统一做——原先 Windows 在循环内 `seen.insert`
+/// 后才 push，语义就是「保留首个」，与这里的 retain 等价，挪过来不改变行为。
+fn finalize_desktop(
+    mut entries: Vec<(String, String, String, Option<String>)>,
+) -> Vec<(String, String, String, Option<String>)> {
+    let mut seen: std::collections::HashSet<String> = std::collections::HashSet::new();
+    entries.retain(|e| seen.insert(e.1.to_lowercase()));
+    // 分类展示顺序：应用 → 网页 → 文件 → 文件夹，同类别内按名称排序
+    let kind_rank = |k: &str| match k {
+        "app" => 0,
+        "web" => 1,
+        "file" => 2,
+        _ => 3,
+    };
+    entries.sort_by(|a, b| {
+        kind_rank(&a.2)
+            .cmp(&kind_rank(&b.2))
+            .then_with(|| a.0.to_lowercase().cmp(&b.0.to_lowercase()).then_with(|| a.1.cmp(&b.1)))
+    });
+    const MAX_DESKTOP: usize = 500;
+    if entries.len() > MAX_DESKTOP {
+        entries.truncate(MAX_DESKTOP);
+    }
+    log::info!("扫描桌面: 共 {} 项", entries.len());
+    entries
+}
+
 /// 单次 PowerShell 枚举用户桌面一层并分类，输出 DESK=<json> 行（name/target/kind/src），
-/// Rust 侧解析、二次去重、排序、限量。名称/路径取值一律在 PS 内 Trim，中文经 UTF-8 输出。
+/// Rust 侧解析后交 finalize_desktop 收尾。名称/路径取值一律在 PS 内 Trim，中文经 UTF-8 输出。
 /// `src` = 该条目对应的桌面快捷方式原始路径（仅 `.lnk`/`.url` 非空），供「导入后清理」用。
+///
+/// **仅 Windows**：macOS 的候选枚举在 `scanner_mac::scan_desktop`（纯文件系统读
+/// .app/.webloc，无 PowerShell）。两平台共用 finalize_desktop 做去重/排序/限量。
+#[cfg(target_os = "windows")]
 fn scan_desktop_candidates() -> Result<Vec<(String, String, String, Option<String>)>, String> {
     let script = r#"
 $ErrorActionPreference = 'SilentlyContinue'
@@ -4155,7 +4216,6 @@ foreach ($e in $out) { Write-Output ('DESK=' + ($e | ConvertTo-Json -Compress)) 
 
     let stdout = String::from_utf8_lossy(&output.stdout);
     let mut entries: Vec<(String, String, String, Option<String>)> = Vec::new();
-    let mut seen: std::collections::HashSet<String> = std::collections::HashSet::new();
     for line in stdout.lines() {
         let Some(json) = line.strip_prefix("DESK=") else {
             continue;
@@ -4184,38 +4244,29 @@ foreach ($e in $out) { Write-Output ('DESK=' + ($e | ConvertTo-Json -Compress)) 
         if name.is_empty() || target.is_empty() {
             continue;
         }
-        if !seen.insert(target.to_lowercase()) {
-            continue;
-        }
+        // 去重交给 finalize_desktop 统一按 target 保留首个，与 macOS 共用同一段
         entries.push((name.to_string(), target.to_string(), kind.to_string(), source));
     }
-    // 分类展示顺序：应用 → 网页 → 文件 → 文件夹，同类别内按名称排序
-    let kind_rank = |k: &str| match k {
-        "app" => 0,
-        "web" => 1,
-        "file" => 2,
-        _ => 3,
-    };
-    entries.sort_by(|a, b| {
-        kind_rank(&a.2)
-            .cmp(&kind_rank(&b.2))
-            .then_with(|| {
-                a.0.to_lowercase()
-                    .cmp(&b.0.to_lowercase())
-                    .then_with(|| a.1.cmp(&b.1))
-            })
-    });
-    const MAX_DESKTOP: usize = 500;
-    if entries.len() > MAX_DESKTOP {
-        entries.truncate(MAX_DESKTOP);
-    }
-    log::info!("扫描桌面: 共 {} 项", entries.len());
-    Ok(entries)
+    Ok(finalize_desktop(entries))
 }
 
-/// 删除桌面上的快捷方式（仅 `.lnk`/`.url`），供「扫描桌面 → 导入后清理」使用。
-/// 安全护栏（缺一不可）：①扩展名必须是 `.lnk`/`.url` ②必须是普通文件 ③必须是**用户桌面**
-/// 的直接子项。绝不删除文件夹、`.exe` 及其它文件；不在护栏杆内的路径静默跳过。
+/// macOS 桌面候选：枚举 ~/Desktop 一层并分类（scanner_mac）。
+/// `.app` → 应用；目录 → 文件夹；`.webloc` → 网页（plutil 取 URL）；`.alias` → 跳过；
+/// 其它文件 → 文件。`src` 仅 .webloc 有（供「导入后清理」）。
+#[cfg(target_os = "macos")]
+fn scan_desktop_candidates() -> Result<Vec<(String, String, String, Option<String>)>, String> {
+    Ok(finalize_desktop(crate::scanner_mac::scan_desktop()))
+}
+
+/// 删除桌面上的快捷方式，供「扫描桌面 → 导入后清理」使用。
+/// 安全护栏（缺一不可）：①扩展名必须是快捷方式类（`.lnk`/`.url`/`.webloc`）
+/// ②必须是普通文件 ③必须是**用户桌面**的直接子项。绝不删除文件夹、`.exe` 及其它文件；
+/// 不在护栏杆内的路径静默跳过。
+///
+/// `.webloc` 是 macOS 的网页快捷方式（Windows 版对应 `.url`）：mac 的
+/// `scanner_mac::scan_desktop` 会给网页项填 `source`（.webloc 原始路径）供这里清理。
+/// 无条件入白名单而不再开 cfg 分支——`.webloc` 在 Windows 上不会被产出，加进去无害，
+/// 且让这个函数保持单一平台无关形态（少一处 cfg 漂移点）。
 #[tauri::command]
 pub fn delete_desktop_shortcuts(paths: Vec<String>) -> Result<usize, String> {
     let Some(desktop) = dirs::desktop_dir() else {
@@ -4230,7 +4281,7 @@ pub fn delete_desktop_shortcuts(paths: Vec<String>) -> Result<usize, String> {
             .and_then(|e| e.to_str())
             .map(|s| s.to_lowercase())
             .unwrap_or_default();
-        if ext != "lnk" && ext != "url" {
+        if ext != "lnk" && ext != "url" && ext != "webloc" {
             log::warn!("跳过清理（非快捷方式）: {}", raw);
             continue;
         }
@@ -4300,22 +4351,55 @@ pub struct BrowserBookmarkScan {
 /// 只建一条资源，不怕跨浏览器重复展示）。Firefox 的 places.sqlite 属二期，不在此列。
 #[tauri::command]
 pub fn scan_browser_bookmarks(dedupe: bool) -> Result<BrowserBookmarkScan, String> {
-    const MAX_BOOKMARKS: usize = 2000;
     let Some(local) = dirs::data_local_dir() else {
-        return Ok(BrowserBookmarkScan {
-            items: vec![],
-            profiles: vec![],
-            duplicates: 0,
-            skipped: 0,
-            truncated: 0,
-        });
+        return Ok(empty_scan());
     };
-    // (展示名, User Data 相对路径)；均为 Chromium 系，Bookmarks 结构一致
+    scan_browser_bookmarks_at(&local, dedupe)
+}
+
+/// base 目录下没有该浏览器数据根时返回的空结果（单一构造点，避免各处手拼漏字段）。
+fn empty_scan() -> BrowserBookmarkScan {
+    BrowserBookmarkScan { items: vec![], profiles: vec![], duplicates: 0, skipped: 0, truncated: 0 }
+}
+
+/// 在给定数据根目录下扫描 Chromium 系书签（`scan_browser_bookmarks` 的实现体）。
+///
+/// **base 由调用方传入而不是内部取 `data_local_dir()`**，是为了可测：单测用一个
+/// tempfile 造出与各平台真实结构一致的目录树，就能验「路径拼对了、书签读到了」。
+/// 书签扫描的 macOS bug 正是「路径写错却静默返回空」——没有注入点就只能靠肉眼
+/// 对路径，而肉眼对不出「反斜杠在 mac 是合法文件名字符」这种坑。
+fn scan_browser_bookmarks_at(
+    local: &std::path::Path,
+    dedupe: bool,
+) -> Result<BrowserBookmarkScan, String> {
+    const MAX_BOOKMARKS: usize = 2000;
+    // (展示名, 浏览器数据根相对路径)；均为 Chromium 系，Bookmarks 结构一致。
+    //
+    // **平台差异只在「数据根」这一层**，其余遍历 profile / 读 Bookmarks+AccountBookmarks /
+    // collect_bookmark_children 完全通用，所以只分支这个数组、不复制整个函数：
+    //   Windows：%LOCALAPPDATA%\<Vendor>\User Data\<Profile>\Bookmarks（有 User Data 中间层）
+    //   macOS：  ~/Library/Application Support/<Vendor>/<Profile>/Bookmarks
+    //            （无 User Data 层，profile 直接是 Google/Chrome 的子目录）
+    // data_local_dir() 在两平台各自返回正确基目录（实测 macOS 返回 Some(~/Library/
+    // Application Support)，不是 None），所以基目录也不用分支，只分支相对路径。
+    //
+    // 反斜杠在 macOS 上是**合法文件名字符**——若沿用 Windows 的 `Google\Chrome\User Data`，
+    // join 出来是一个真名叫 `Google\Chrome\User Data` 的目录，必然不存在 → 整个函数
+    // 静默返回空列表。这比报错更隐蔽：用户看到的是「一个书签都没有」而不是「出错了」，
+    // 无从分辨是「真没书签」还是「路径写错」。这正是 macOS 上书签扫描一直为空的根因。
+    #[cfg(target_os = "windows")]
     let vendors: [(&str, &str); 4] = [
         ("Chrome", r"Google\Chrome\User Data"),
         ("Edge", r"Microsoft\Edge\User Data"),
         ("Brave", r"BraveSoftware\Brave-Browser\User Data"),
         ("Chromium", r"Chromium\User Data"),
+    ];
+    #[cfg(target_os = "macos")]
+    let vendors: [(&str, &str); 4] = [
+        ("Chrome", "Google/Chrome"),
+        ("Edge", "Microsoft Edge"),
+        ("Brave", "BraveSoftware/Brave-Browser"),
+        ("Chromium", "Chromium"),
     ];
 
     let mut found: Vec<BrowserBookmark> = Vec::new();
@@ -8279,4 +8363,84 @@ mod tests {
         assert_eq!(dedupe_within_browser(&mut raw, false), 0);
         assert_eq!(raw.len(), 2);
     }
+
+    /// 按**当前平台的真实目录结构**造 Chrome 数据根，验证书签能读到。
+    ///
+    /// 这条是 macOS 书签「静默返回空」bug 的专属防线：mac 上没有 `User Data` 中间层、
+    /// 且反斜杠是合法文件名字符，若 vendors 用了 Windows 的 `Google\Chrome\User Data`，
+    /// join 出一个真名叫那个的目录、必然不存在 → 整个函数返回空列表而不报错。
+    /// fixture 跟着 cfg 走，所以在 mac 上验的是 mac 路径、在 Windows 上验的是 Windows 路径，
+    /// 两边都真命中——不是那种「只在某一个平台为真」的假断言。
+    #[test]
+    fn scan_browser_bookmarks_reads_chromium_tree_at_platform_layout() {
+        let base = tempfile::tempdir().unwrap();
+        #[cfg(target_os = "macos")]
+        let chrome_root = base.path().join("Google/Chrome");
+        #[cfg(not(target_os = "macos"))]
+        let chrome_root = base.path().join(r"Google\Chrome\User Data");
+        let profile = chrome_root.join("Default");
+        std::fs::create_dir_all(&profile).unwrap();
+
+        let bookmarks = r#"{
+          "roots": {
+            "bookmark_bar": {
+              "name": "书签栏",
+              "children": [
+                {"type": "url", "name": "示例", "url": "https://example.com/"},
+                {"type": "folder", "name": "子夹", "children": [
+                  {"type": "url", "name": "嵌套", "url": "https://nested.com/"}
+                ]}
+              ]
+            }
+          }
+        }"#;
+        std::fs::write(profile.join("Bookmarks"), bookmarks).unwrap();
+
+        let scan = scan_browser_bookmarks_at(base.path(), true).unwrap();
+        assert_eq!(scan.items.len(), 2, "按本平台目录结构应读到两条书签（顶层 + 嵌套）");
+        assert_eq!(scan.profiles.len(), 1);
+        assert_eq!(scan.profiles[0].browser, "Chrome");
+        assert_eq!(scan.profiles[0].count, 2);
+        let urls: Vec<_> = scan.items.iter().map(|b| b.target.as_str()).collect();
+        assert!(urls.contains(&"https://example.com/"));
+        assert!(urls.contains(&"https://nested.com/"));
+        // 嵌套书签的 folder 带上前缀层级
+        let nested = scan.items.iter().find(|b| b.target == "https://nested.com/").unwrap();
+        assert!(nested.folder.contains("子夹"), "文件夹层级要进 folder 字段，实际: {}", nested.folder);
+    }
+
+    /// 只有 `AccountBookmarks`（登录 Google 账号后的账号存储）时也要读到。
+    ///
+    /// 这是 windows 版已有的行为（2026-10-09 修过「本地 Bookmarks 不存在导致书签消失」），
+    /// mac 走同一份实现体，必须一起保住——否则 mac 上登录账号、书签只存账号库的用户
+    /// 会看到空列表，又是那个「静默返回空」的同款陷阱。
+    #[test]
+    fn scan_browser_bookmarks_reads_account_bookmarks_when_local_absent() {
+        let base = tempfile::tempdir().unwrap();
+        #[cfg(target_os = "macos")]
+        let profile = base.path().join("Google/Chrome/Default");
+        #[cfg(not(target_os = "macos"))]
+        let profile = base.path().join(r"Google\Chrome\User Data\Default");
+        std::fs::create_dir_all(&profile).unwrap();
+        // 刻意只写 AccountBookmarks、不写 Bookmarks
+        let bookmarks = r#"{"roots":{"bookmark_bar":{"name":"书签栏","children":[{"type":"url","name":"账号","url":"https://acct.com/"}]}}}"#;
+        std::fs::write(profile.join("AccountBookmarks"), bookmarks).unwrap();
+
+        let scan = scan_browser_bookmarks_at(base.path(), true).unwrap();
+        assert_eq!(scan.items.len(), 1, "只有 AccountBookmarks 时也要读到");
+        assert_eq!(scan.items[0].target, "https://acct.com/");
+    }
+
+    /// 数据根下没有任何浏览器目录时返回空结果（不是错误）。
+    /// 反向断言：确认「空」是「真的没有」而不是「路径错了读不到」——
+    /// 上面两条正向测试命中了正确结构，这条保证空结构也走同一出口、不 panic。
+    #[test]
+    fn scan_browser_bookmarks_empty_base_is_ok() {
+        let base = tempfile::tempdir().unwrap();
+        let scan = scan_browser_bookmarks_at(base.path(), true).unwrap();
+        assert!(scan.items.is_empty());
+        assert!(scan.profiles.is_empty());
+        assert_eq!(scan.truncated, 0);
+    }
 }
+

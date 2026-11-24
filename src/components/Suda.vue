@@ -1234,7 +1234,8 @@ async function onScanImported(items: ScanItem[], cleanShortcuts = false) {
       void reportClientError('速达扫描导入失败', e)
     }
   }
-  // 桌面模式可选：导入成功后清理桌面上的 .lnk/.url（Rust 侧有「仅快捷方式 + 仅用户桌面」护栏）
+  // 桌面模式可选：导入成功后清理桌面上的快捷方式（Windows .lnk/.url、macOS .webloc；
+  // Rust 侧有「仅快捷方式 + 仅用户桌面」护栏，见 delete_desktop_shortcuts）
   let cleaned = 0
   if (cleanShortcuts && importedSources.length > 0) {
     try {

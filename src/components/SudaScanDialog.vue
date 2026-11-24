@@ -14,7 +14,8 @@ export interface ScanItem {
   browser?: string
   /** 导入时归入的速达小类名（书签按文件夹归类时填；null = 默认归类/未归类） */
   category?: string | null
-  /** 桌面快捷方式原始路径（仅 .lnk/.url 有），供「导入后清理桌面快捷方式」用 */
+  /** 桌面快捷方式原始路径（Windows 仅 .lnk/.url、macOS 仅 .webloc 有），
+   *  供「导入后清理桌面快捷方式」用；护栏见后端 delete_desktop_shortcuts */
   source?: string | null
 }
 </script>
@@ -27,6 +28,7 @@ import type { BrowserProfileStat } from '../api/tauri'
 import { useStore } from '../stores/workbench'
 import { useFocusTrap } from '../composables/useFocusTrap'
 import { accentOf, iconSrc } from '../composables/useResourceIcon'
+import { IS_MAC } from '../utils/platform'
 
 const props = withDefaults(defineProps<{ visible: boolean; mode?: ScanMode }>(), {
   mode: 'apps',
@@ -56,7 +58,8 @@ const bookmarkMeta = ref<{
 const checked = ref<Set<string>>(new Set())
 const keyword = ref('')
 const brokenIcons = ref<Set<string>>(new Set())
-/** 桌面模式：导入后是否顺手清理桌面上的 .lnk/.url（只清快捷方式，绝不动文件/文件夹/exe） */
+/** 桌面模式：导入后是否顺手清理桌面上的快捷方式（Windows .lnk/.url、macOS .webloc；
+ *  只清快捷方式，绝不动文件/文件夹/exe——护栏在后端 delete_desktop_shortcuts） */
 const cleanShortcuts = ref(false)
 /** 书签模式：是否按浏览器文件夹设置速达小类（默认开，浏览器里已分好的目录直接沿用） */
 const groupByFolder = ref(true)
@@ -459,6 +462,15 @@ const selectedCount = computed(() => {
   return n
 })
 
+/**
+ * 清理选项上要展示的快捷方式扩展名（按平台）。
+ *
+ * 这是**删除类操作**，文案必须精确到「到底会删什么」——写死 `.lnk / .url` 会让
+ * macOS 用户以为「我的 .webloc 不会被删」，而实际后端护栏（delete_desktop_shortcuts）
+ * 是认 .webloc 的。宁可多一个平台分支，也不要在不可逆操作上给模糊信息。
+ */
+const shortcutExtLabel = computed(() => (IS_MAC ? '.webloc' : '.lnk / .url'))
+
 /** 已勾选且可清理的桌面快捷方式数量（决定「清理桌面快捷方式」是否可选） */
 const selectedShortcuts = computed(() =>
   items.value.filter(
@@ -686,7 +698,7 @@ onBeforeUnmount(() => window.removeEventListener('keydown', onKeydown))
                 @change="cleanShortcuts = !cleanShortcuts"
               />
               <span>
-                导入后<b>清理桌面快捷方式</b>（删掉这 {{ selectedShortcuts }} 个 .lnk / .url；文件 / 文件夹 / exe <b>不动</b>）
+                导入后<b>清理桌面快捷方式</b>（删掉这 {{ selectedShortcuts }} 个 {{ shortcutExtLabel }}；文件 / 文件夹 / exe <b>不动</b>）
               </span>
             </label>
           </template>
