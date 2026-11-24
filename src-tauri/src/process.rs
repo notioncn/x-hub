@@ -72,6 +72,17 @@ pub fn launch_program(path: &str, args: Option<&str>) -> Result<(), String> {
     // 路径型目标先查存在性：走 cmd /C 时「文件不存在」只会出现在 cmd 自己的
     // stderr，父进程 spawn 照样成功 → 前端拿到 Ok、界面毫无反应（应用卸载后
     // 点速达图标即如此）。这里明确报 TARGET_NOT_FOUND，供前端提示「可删除」。
+    //
+    // **仅 Windows**：判据是 `is_file()`，而 macOS 的应用是 `.app` **目录包**
+    // （Contents/MacOS/xxx 才是里面的真身），`is_file()` 恒为 false —— 于是每一个
+    // .app 都会在这里被误判成「已卸载」，**根本到不了下面那个正确的 mac 启动分支**
+    // （`if target.is_dir() { open_macos_app(..) }`）。用户看到的正是「速达里点应用
+    // 一个都打不开」，而顶部还挂着「找不到对应程序，可去除」的误导提示
+    // （实测 Notion / Z-Library 都在 /Applications 里好好存在着）。
+    //
+    // 非 Windows 不需要这段：下面已有 `!target.exists()` 检查覆盖同一目的，
+    // 而 `exists()` 对目录与文件都成立，才是 mac/Linux 的正确判据。
+    #[cfg(target_os = "windows")]
     if looks_like_file_path(path) && !std::path::Path::new(path.trim()).is_file() {
         return Err(format!(
             "TARGET_NOT_FOUND: 找不到对应程序「{}」（可能已卸载或移动）",
@@ -90,11 +101,24 @@ pub fn launch_program(path: &str, args: Option<&str>) -> Result<(), String> {
     // （无空白、含分隔符）先做存在性校验直接报错；带空白的 shell 片段（如
     // "python x.py"）与裸命令名（如 "code"，PATH 查找）保持 cmd /C 的等价能力
     // 照旧交 sh -c。
+    //
+    // 判据用 `exists()` 而不是 `is_file()`：macOS 的应用是 `.app` 目录包，
+    // `is_file()` 会把**存在的应用**误判成已卸载（这正是上面 Windows 段不能
+    // 用在 mac 上的原因）。`exists()` 对目录与文件都成立，两平台通用。
+    //
+    // 错误文本带 `TARGET_NOT_FOUND` token：前端 `launchError.ts` 按它决定
+    // 「可从结果中去除」的提示（用的是 includes，不要求前缀在最前）。
+    // 原先这里写的是「启动程序失败…路径不存在」，于是 mac 上**真被卸载**的应用
+    // 点下去只有一句干巴巴的报错，用户找不到清理入口——而 Windows 有。
+    // 两个平台在这件事上的体验不该不对称。
     #[cfg(not(target_os = "windows"))]
     if !target.exists() {
         let t = path.trim();
         if !t.is_empty() && !t.contains(char::is_whitespace) && (t.contains('/') || t.contains('\\')) {
-            return Err(format!("启动程序失败「{path}」: 路径不存在"));
+            return Err(format!(
+                "TARGET_NOT_FOUND: 找不到对应程序「{}」（可能已卸载或移动）",
+                t
+            ));
         }
     }
     let mut cmd = if target.is_file() {
@@ -590,6 +614,49 @@ fn explorer_select_arg(abs: &std::path::Path) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// **存在的应用不能被报「已卸载」**——本轮真实 bug 的防线。
+    ///
+    /// macOS 的应用是 `.app` 目录包。存在性检查原先用 `is_file()`（Windows 语义，
+    /// exe 是文件），于是 `Path::new("/Applications/Notion.app").is_file()` 恒为 false
+    /// → 每一个 .app 都被误判成已卸载，**根本到不了下面 `if target.is_dir()` 那个
+    /// 正确的 mac 启动分支**。用户看到的正是「速达里点应用一个都打不开」，
+    /// 顶部还挂着「找不到对应程序，可去除」——而实测 Notion / Z-Library
+    /// 都在 /Applications 里好好存在着。
+    ///
+    /// 断言方向刻意**不依赖 `open` 的真实行为**：`open_macos_app` 只看 spawn 成不成功，
+    /// 所以这里只要求「错误不是 TARGET_NOT_FOUND」，至于临时造的假 bundle 会不会
+    /// 真被系统拉起，不是本条要验的事（那属于 open 的语义，不是存在性检查的）。
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn existing_app_bundle_is_not_reported_as_missing() {
+        let dir = tempfile::tempdir().unwrap();
+        let app = dir.path().join("Fake.app");
+        std::fs::create_dir_all(app.join("Contents/MacOS")).unwrap();
+        // 前置事实：.app 是目录，is_file() 为 false —— 这正是旧判据误伤的原因
+        assert!(app.is_dir(), "造的 fixture 该是目录");
+        assert!(!app.is_file(), ".app 目录的 is_file() 必须是 false（旧判据据此误判）");
+
+        let r = launch_program(app.to_str().unwrap(), None);
+        if let Err(e) = &r {
+            assert!(!e.contains("TARGET_NOT_FOUND"),
+                "存在的 .app 不该被报已卸载，实际: {e}");
+        }
+        // Ok 与「非 TARGET_NOT_FOUND 的 Err」都可接受：取决于系统 open 对假 bundle 的反应。
+        // 本条要守的是**别在存在性检查这一层就把存在的应用拦掉**。
+    }
+
+    /// 非 Windows 的失效路径也要带 TARGET_NOT_FOUND token，让前端给「可去除」入口。
+    ///
+    /// 原先这里写的是「启动程序失败…路径不存在」，于是 mac 上**真被卸载**的应用
+    /// 点下去只有一句干巴巴的报错、没有清理入口，而 Windows 有——两个平台不该不对称。
+    #[cfg(not(target_os = "windows"))]
+    #[test]
+    fn missing_path_carries_target_not_found_token_on_unix() {
+        let err = launch_program("/nonexistent/path/xyz", None).unwrap_err();
+        assert!(err.contains("TARGET_NOT_FOUND"),
+            "失效路径要带 token，前端才认（launchError.ts 用 includes 判定），实际: {err}");
+    }
 
     #[test]
     fn launch_nonexistent_program_returns_error() {

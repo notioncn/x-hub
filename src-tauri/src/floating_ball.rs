@@ -792,9 +792,11 @@ fn ensure_window(app: &AppHandle) -> tauri::Result<()> {
     }
     let win = builder.build()?;
 
-    // 彻底不进任务栏（Windows 专属：tao 的 skip_taskbar 只是一次性 DeleteTab，
-    // 窗口仍带 WS_EX_APPWINDOW，会在 hide/show 后重新长出任务栏按钮，见 win_taskbar 模块注释）
-    #[cfg(target_os = "windows")]
+    // 彻底不进任务栏（tao 的 skip_taskbar 只是一次性 DeleteTab，Windows 上窗口仍带
+    // WS_EX_APPWINDOW、会在 hide/show 后重新长出任务栏按钮，见 win_taskbar 模块注释）。
+    // 与下面的 show 同口径**无条件调用**：apply 在非 Windows 上是空操作（幂等、廉价），
+    // 门控它只会让「建窗时摘按钮」与「每次显示摘按钮」两处口径不一致——
+    // 一处无条件、一处门控，读代码的人得花力气确认哪处是对的。
     crate::win_taskbar::apply(&win);
 
     place_initial(app, &win);
@@ -879,10 +881,20 @@ pub fn sync_with_main(app: &AppHandle) {
     if keep_ball {
         // 曾以菜单态被隐藏时先回到球态几何再显示（隐藏期间收拢，跳动不可见）
         apply_geometry(&win, false, None);
-        // webview_mem 在非 Windows 上是空操作（安全调用）；Windows 专属的任务栏
-        // 摘除在此门控
+        // 浮窗显示一律走 win_taskbar::show（底座约定 48：它内部先 win.show()
+        // 再 apply() 重摘任务栏按钮；非 Windows 上 apply 是空操作，故无条件安全）。
+        //
+        // **这里原先被 `#[cfg(target_os = "windows")]` 门控掉，是 macOS 悬浮球
+        // 完全不显示的根因**：本函数是浮窗从 hide 恢复的唯一显示点——
+        // ensure_window 建窗时用 `.visible(true)` 只管首次，之后每次
+        // 「停用 → 隐藏」再「启用 → sync_with_main」都只能靠这一行把窗口 show 回来。
+        // 门控掉它之后，mac 上窗口几何设了、webview_mem 通知了、`floating-ball-shown`
+        // 事件也发了，**唯独没 show** → 球永远不可见，而日志一切正常（最难查的形态）。
+        //
+        // 底座另外 6 处浮窗（sticky_window / countdown_window / float_window /
+        // notify / recorder / search_window）全部**无条件**调用 show，
+        // 只有悬浮球门控了——不是它有特殊理由，是移植时漏改。
         crate::webview_mem::on_shown(app, LABEL);
-        #[cfg(target_os = "windows")]
         crate::win_taskbar::show(&win);
         // 通知页面复位菜单态（几何已在上面收拢）
         use tauri::Emitter;
