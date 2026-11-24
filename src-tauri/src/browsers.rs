@@ -70,28 +70,16 @@ pub fn list_installed() -> Vec<InstalledBrowser> {
 /// 逐个 spawn plutil ~15ms、几十个应用串行要一秒多，用 10 个并行 worker 提速。
 #[cfg(not(target_os = "windows"))]
 pub fn list_installed() -> Vec<InstalledBrowser> {
-    use std::path::PathBuf;
-
-    let mut roots: Vec<PathBuf> = vec![
-        PathBuf::from("/Applications"),
-        PathBuf::from("/System/Applications"),
-    ];
-    if let Some(home) = dirs::home_dir() {
-        roots.push(home.join("Applications"));
-    }
-    let mut apps: Vec<PathBuf> = Vec::new();
-    for root in roots {
-        let Ok(entries) = std::fs::read_dir(&root) else {
-            continue;
-        };
-        for entry in entries.flatten() {
-            let path = entry.path();
-            // 只认目录形态的 .app（排除同名文件/别名）
-            if path.is_dir() && path.extension().and_then(|e| e.to_str()) == Some("app") {
-                apps.push(path);
-            }
-        }
-    }
+    // .app 枚举与判定走共享层 app_bundle（速达「扫描已安装应用」用同一份）。
+    // 浏览器检测要含 /System/Applications —— Safari 就在那里，漏了就找不到系统浏览器。
+    //
+    // 合并带来的一个行为改善：原先这里写的是严格小写 `== Some("app")`，
+    // 而共享判定是 eq_ignore_ascii_case。macOS 默认文件系统大小写不敏感，
+    // `Foo.APP` 与 `Foo.app` 指向同一目录，严格比较会漏掉它——同一个 .app
+    // 在速达列表里看得见、在浏览器下拉里看不见，那种差异不报错、只让人困惑。
+    let apps = crate::app_bundle::enumerate_app_bundles(
+        &crate::app_bundle::app_roots(true),
+    );
 
     let mut found: Vec<InstalledBrowser> = {
         let chunk = (apps.len() / 10).max(1);
@@ -258,3 +246,4 @@ mod tests {
         let _ = list_installed();
     }
 }
+

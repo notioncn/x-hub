@@ -8,12 +8,19 @@
 //! 本模块改用**纯文件系统枚举 + 系统自带工具**（与 `clipboard_mac.rs`、
 //! `app_icon.rs` 的 mac 分支同一取向：不引 objc2 全家桶、不加新依赖）：
 //!
-//! - 应用：枚举 `/Applications` 与 `~/Applications` 两层的 `.app` 包。
+//! - 应用：枚举标准应用目录下的 `.app` 包（遍历与判定在 `app_bundle`，与 browsers 共用一份）。
 //!   名称取**包目录名去 `.app`**（`file_stem`），与 `parse_dropped_path` 的 mac 分支
 //!   同口径——用户拖入 Safari.app 和扫描列表里看到的必须是同一个名字，
 //!   两套取名规则迟早让人困惑「怎么拖进来和扫出来的名字不一样」。
-//!   不读 `CFBundleDisplayName`：那要对每个 .app 起一次 plutil 进程，
-//!   本机 37 个应用就是 37 次子进程，为个显示名不值当，且会引入第二套名称口径。
+//!
+//!   **不读 `CFBundleDisplayName`，理由是口径而不是性能**
+//!   （我初版写的「每个 .app 起一次 plutil、37 次不值当」是**错的**——
+//!   `browsers.rs` 早就在用 10 并行 worker 读这个字段，串行一秒多被压掉了，
+//!   性能根本不构成障碍）。真实理由：速达的名字必须与拖入解析一致，
+//!   而 `parse_dropped_path` 用目录名；要改成读 plist 就得**连它一起改**，
+//!   那是两处联动。何况 `CFBundleDisplayName` 与目录名多数情况不同
+//!   （`Visual Studio Code.app` 的显示名是 "Code"），改了会让用户发现
+//!   「扫描列表里叫 Code，我拖进去的同一个文件叫 Visual Studio Code」。
 //! - 桌面：枚举 `~/Desktop` 一层（不递归，对齐 Windows 版「只用户桌面、不公共桌面」）。
 //!   `.app` → 应用；目录 → 文件夹；`.webloc` → 网页（内容是 plist，用 plutil 取 URL）；
 //!   `.alias` → **跳过**（别名目标解析不到，对齐 Windows 版「.lnk 解析不到目标就 return」
@@ -26,7 +33,9 @@
 //! 同一套「去重、排序、限量、图标」口径，不会因为两套实现各自演化而出现
 //! 「同一批应用在两个平台上顺序/数量不同」。
 
-use std::path::{Path, PathBuf};
+// 只导 Path：roots 构造与 .app 枚举已移交给 app_bundle，本模块不再自己造 PathBuf
+// （测试里的 make_app 返回值另在 tests 内导）。
+use std::path::Path;
 
 /// 应用候选：(名称, .app 绝对路径, 图标源)。
 ///
@@ -38,30 +47,23 @@ pub type AppCandidate = (String, String, Option<String>);
 /// kind ∈ {app, web, file, folder}；source = 桌面快捷方式原始路径（仅 .webloc 有，供清理）。
 pub type DesktopCandidate = (String, String, String, Option<String>);
 
-/// 枚举已安装应用：`/Applications` + `~/Applications` 两层的 .app 包。
+/// 枚举已安装应用：标准应用目录下的 .app 包。
 ///
-/// 两层都要：`/Applications` 是系统级安装位，`~/Applications` 是用户级
-/// （Homebrew Cask、Mac App Store 之外的手动安装常落这里）。只扫一层会漏。
-/// 同名 .app 出现在两层时按 target 去重（commands.rs 的 seen 集合负责），
+/// roots 与 .app 判定都在 `app_bundle`（与 `browsers.rs` 共用一份，判定不可能分叉）。
+/// 速达走 `include_system = false`：`/System/Applications` 里是系统设置/磁盘工具/终端
+/// 等约三十个用户不会放进一键启动的东西，混进来只会淹没列表。
+/// 要 Safari 可以走拖入或手动添加（`parse_dropped_path` 的 mac 分支已支持 .app）。
+///
+/// 同名 .app 出现在多个 root 时按 target 去重（commands.rs 的 finalize_apps 负责），
 /// 这里**不去重**——把去重留给共享段，避免两处都有去重逻辑、口径漂移。
 pub fn scan_apps() -> Vec<AppCandidate> {
-    let mut roots: Vec<PathBuf> = vec![PathBuf::from("/Applications")];
-    if let Some(home) = dirs::home_dir() {
-        roots.push(home.join("Applications"));
-    }
-    let mut out: Vec<AppCandidate> = Vec::new();
-    for root in roots {
-        let Ok(entries) = std::fs::read_dir(&root) else {
-            // 目录不存在或无权限（~/Applications 常常不存在）：静默跳过，不是错误
-            continue;
-        };
-        for entry in entries.flatten() {
-            if let Some(c) = classify_app_entry(&entry.path()) {
-                out.push(c);
-            }
-        }
-    }
-    out
+    crate::app_bundle::enumerate_app_bundles(&crate::app_bundle::app_roots(false))
+        .iter()
+        // 闭包而不是直接传函数引用：&PathBuf → &Path 的 deref coercion 只在
+        // 函数调用的实参位置上生效，filter_map 收的是 fn(&PathBuf)->_，
+        // 直接传 classify_app_entry 会类型不匹配（E0631）。
+        .filter_map(|p| classify_app_entry(p))
+        .collect()
 }
 
 /// 对一个目录条目判定是否为可导入应用；返回 None 表示跳过。
@@ -69,7 +71,7 @@ pub fn scan_apps() -> Vec<AppCandidate> {
 /// 与 `classify_desktop_entry` 同样抽成纯函数供单测直接验生产实现
 /// （见该函数注释里的「验了个假的」陷阱说明）。
 fn classify_app_entry(path: &Path) -> Option<AppCandidate> {
-    if !is_app_bundle(path) {
+    if !crate::app_bundle::is_app_bundle(path) {
         return None;
     }
     let name = app_display_name(path);
@@ -106,7 +108,8 @@ fn classify_desktop_entry(path: &Path) -> Option<DesktopCandidate> {
     }
     let owned = path.to_string_lossy().into_owned();
     if path.is_dir() {
-        if is_app_bundle(path) {
+        // 判定用共享层那份（与 browsers / scan_apps 同一个函数，不可能分叉）
+        if crate::app_bundle::is_app_bundle(path) {
             // .app 包：名称去 .app 后缀，与扫描应用同口径
             let stem = path
                 .file_stem()
@@ -118,18 +121,17 @@ fn classify_desktop_entry(path: &Path) -> Option<DesktopCandidate> {
             Some((name, owned, "folder".into(), None))
         }
     } else {
+        // 非目录：只有 .webloc 能当网页；其余一律按文件。
+        //
+        // 这里**刻意不再有 `"app"` 分支**（初版有，把「叫 Foo.app 的普通文件」归为应用）。
+        // 那与共享判定 `app_bundle::is_app_bundle` 自相矛盾——它明确说普通文件不算应用包。
+        // 矛盾的实际后果是：用户桌面上一个解坏的 `Foo.app` 文件会被列成应用，
+        // 点一下启动失败，看起来像 x-hub 的 bug。归成文件才诚实（能打开、看得见是坏东西）。
         match ext_of(path).as_str() {
             "webloc" => plist_url(path).map(|url| (name, url, "web".into(), Some(owned))),
-            // 单文件 .app（罕见，mac 应用几乎都是目录包）：按应用
-            "app" => Some((name, owned, "app".into(), None)),
             _ => Some((name, owned, "file".into(), None)),
         }
     }
-}
-
-/// 是否 .app 应用包：目录 + .app 扩展名。
-fn is_app_bundle(p: &Path) -> bool {
-    p.is_dir() && p.extension().and_then(|e| e.to_str()).map(|e| e.eq_ignore_ascii_case("app")).unwrap_or(false)
 }
 
 /// .app 的展示名 = 包目录名去 .app（与 parse_dropped_path 的 mac 分支一致）。
@@ -184,6 +186,7 @@ fn plist_url(p: &Path) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::path::PathBuf;
 
     // 泛型 AsRef<[u8]>：既收 &str（webloc 的 XML）也收字节（alias 的二进制内容、
     // Info.plist 的 b"..." 字面量），一处助手覆盖所有调用点。
@@ -199,19 +202,24 @@ mod tests {
         app
     }
 
+    /// .app 判定本身在 `app_bundle` 里测（含大小写、缺失路径等更全的用例）。
+    /// 这里只测**速达语境特有的行为**：坏 .app 文件在速达里该落到哪。
+    ///
+    /// 这是本轮合并时发现的自相矛盾点：初版 `classify_desktop_entry` 有个 `"app"` 分支
+    /// 把「叫 Foo.app 的普通文件」归为应用，而判定层明确说它不算应用包。
+    /// 后果是桌面上一个解坏的 Foo.app 会被列成应用、点开启动失败、看起来像 x-hub 的 bug。
+    /// 现在两处都按「不是应用」处理：扫描应用时跳过，扫描桌面时归为文件。
     #[test]
-    fn is_app_bundle_requires_dir_and_app_extension() {
+    fn broken_app_file_is_never_offered_as_app() {
         let dir = tempfile::tempdir().unwrap();
-        let app = make_app(dir.path(), "Safari");
-        assert!(is_app_bundle(&app), ".app 目录是应用包");
-        // 同名但只是文件
-        let fake = dir.path().join("notanapp.app");
-        write(&fake, "x");
-        assert!(!is_app_bundle(&fake), "叫 .app 的普通文件不是应用包");
-        // 目录但没有 .app 后缀
-        let plain = dir.path().join("Folder");
-        std::fs::create_dir(&plain).unwrap();
-        assert!(!is_app_bundle(&plain), "普通目录不是应用包");
+        let broken = dir.path().join("Broken.app");
+        write(&broken, "半截下载的文件");
+
+        // 扫描应用：直接不出现（classify_app_entry 返回 None）
+        assert!(classify_app_entry(&broken).is_none(), "坏 .app 不该进应用列表");
+        // 扫描桌面：归为文件（能看见、能打开，用户自己看得出是坏东西）
+        let d = classify_desktop_entry(&broken).expect("桌面仍该列出它");
+        assert_eq!(d.2, "file", "坏 .app 在桌面按文件处理，不按应用");
     }
 
     #[test]
@@ -318,6 +326,6 @@ mod tests {
         assert_eq!(map.get("note.txt"), Some(&"file".to_string()));
         assert!(!map.contains_key("Target.alias"), "alias 被跳过");
         // 真正用上 app 变量（而不是自反断言糊弄编译器）：确认造的确实是 .app 包
-        assert!(is_app_bundle(&app), "make_app 造的该是 .app 包");
+        assert!(crate::app_bundle::is_app_bundle(&app), "make_app 造的该是 .app 包");
     }
 }

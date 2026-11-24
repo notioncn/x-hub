@@ -4,6 +4,9 @@ mod api_spec;
 mod autostart;
 mod browsers;
 mod app_icon;
+// .app 包枚举的共享层（browsers 与速达扫描共用，判定只一份）；Windows 不走 .app 目录
+#[cfg(not(target_os = "windows"))]
+mod app_bundle;
 mod chat;
 mod chat_window;
 #[cfg(target_os = "windows")]
